@@ -93,7 +93,7 @@ const windowStyle = computed(() => {
     <div ref="modalHost"></div>
     <!-- 悬浮球:留在 shadow 内才能用 --bbi-* 主题变量;自身 position:fixed 贴边,不受 host 影响 -->
     <FloatingOrb v-if="ui.showOrb || (settings.enabled && settings.ui.floatingImagePanel)" />
-    <ImagePanel v-if="imagePanel.open && !ui.open" />
+    <ImagePanel v-if="imagePanel.openRequest" :visible="imagePanel.open && !ui.open" />
     <Transition name="bbi-fade">
       <div
         v-if="ui.open"

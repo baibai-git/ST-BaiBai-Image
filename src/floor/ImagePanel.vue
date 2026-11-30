@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import Icon from '@/components/Icon.vue';
 import Card from '@/floor/Card.vue';
 import { imagePanel, panelSeq, readPanelSlots, type PanelSlot } from '@/floor/panelSlots';
@@ -8,7 +8,8 @@ import { getContext } from '@/st/context';
 import { parseImageTagContent } from '@/st/imageTagRegex';
 import '@/floor/card.css';
 
-const panel = ref<HTMLElement | null>(null);
+const props = defineProps<{ visible: boolean }>();
+const scrollList = ref<HTMLElement | null>(null);
 const closeButton = ref<HTMLButtonElement | null>(null);
 const close = () => (imagePanel.open = false);
 const refresh = () => imagePanel.revision++;
@@ -204,10 +205,55 @@ async function jumpToText(floor: number, slot: PanelSlot): Promise<void> {
   (matches.length === 1 ? matches[0] : message).scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
 
-async function focusFloor(): Promise<void> {
-  await nextTick();
+let restoredList: HTMLElement | null = null;
+let restoreTop: number | null = null;
+
+function scrollKey(chatId: string): string {
+  return `bbi.imagePanel.scroll.v1:${chatId}`;
+}
+
+function restoreScroll(): void {
+  const list = scrollList.value;
+  if (!props.visible || !list || list !== restoredList || restoreTop === null) return;
+  list.scrollTop = restoreTop;
+  if (Array.from(list.querySelectorAll('img')).every(img => img.complete)) restoreTop = null;
+}
+
+function cancelRestore(): void {
+  restoreTop = null;
+}
+
+function rememberScroll(): void {
+  const list = scrollList.value;
+  const chatId = groups.value[0]?.chatId;
+  if (!props.visible || !list || list !== restoredList || !chatId || restoreTop !== null) return;
+  try {
+    localStorage.setItem(scrollKey(chatId), String(list.scrollTop));
+  } catch {
+    // 看图仍可在存储被禁用时使用。
+  }
+}
+
+function focusFloor(): void {
+  closeButton.value?.focus({ preventScroll: true });
+  const list = scrollList.value;
+  const chatId = groups.value[0]?.chatId;
+  if (!list || !chatId) return;
+  if (list !== restoredList) {
+    restoredList = list;
+    try {
+      const top = Number(localStorage.getItem(scrollKey(chatId)));
+      restoreTop = Number.isFinite(top) && top > 0 ? top : null;
+    } catch {
+      restoreTop = null;
+    }
+  }
   if (imagePanel.floor !== null) {
-    panel.value?.querySelector(`[data-floor="${imagePanel.floor}"]`)?.scrollIntoView({ block: 'start' });
+    cancelRestore();
+    list.querySelector(`[data-floor="${imagePanel.floor}"]`)?.scrollIntoView({ block: 'start' });
+    rememberScroll();
+  } else {
+    restoreScroll();
   }
 }
 
@@ -223,19 +269,20 @@ onMounted(() => {
     unsubscribe = () => events.filter(Boolean).forEach(event => eventSource.off?.(event, refresh));
   }
   refresh();
-  closeButton.value?.focus();
-  void focusFloor();
+  if (props.visible) focusFloor();
 });
 onUnmounted(() => {
   window.removeEventListener('resize', onViewportChange);
   unsubscribe();
 });
-watch(() => imagePanel.floor, focusFloor);
+watch([() => props.visible, () => imagePanel.openRequest, scrollList], () => {
+  if (props.visible) focusFloor();
+}, { flush: 'post' });
 </script>
 
 <template>
   <aside
-    ref="panel"
+    v-show="visible"
     class="bbi-image-panel"
     :data-desktop="desktop ? '' : undefined"
     :style="panelStyle"
@@ -264,7 +311,19 @@ watch(() => imagePanel.floor, focusFloor);
         </button>
       </div>
     </header>
-    <div class="image-panel-scroll">
+    <div
+      :key="groups[0]?.chatId"
+      ref="scrollList"
+      class="image-panel-scroll"
+      tabindex="0"
+      aria-label="插图列表"
+      @scroll.passive="rememberScroll"
+      @load.capture="restoreScroll"
+      @error.capture="restoreScroll"
+      @wheel.passive="cancelRestore"
+      @pointerdown="cancelRestore"
+      @keydown="cancelRestore"
+    >
       <p v-if="!groups.length" class="image-panel-empty">这个聊天还没有保存到面板的插图。</p>
       <section v-for="group in groups" :key="`${group.chatId}/${group.floor}/${group.swipeId}`" :data-floor="group.floor">
         <h3>第 {{ group.floor }} 楼</h3>
@@ -316,7 +375,20 @@ watch(() => imagePanel.floor, focusFloor);
   cursor: pointer;
 }
 .image-panel-actions button:hover { background: var(--bbi-border); }
-.image-panel-scroll { flex: 1; min-height: 0; overflow: auto; padding: 0 14px 14px; }
+.image-panel-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 0 14px 14px;
+  scrollbar-width: auto;
+  scrollbar-color: var(--bbi-ink-muted) var(--bbi-surface-2);
+  scrollbar-gutter: stable;
+  touch-action: pan-y;
+}
+.image-panel-scroll::-webkit-scrollbar { display: block; width: 12px; }
+.image-panel-scroll::-webkit-scrollbar-track { background: var(--bbi-surface-2); }
+.image-panel-scroll::-webkit-scrollbar-thumb { background: var(--bbi-ink-muted); border-radius: 8px; }
 .image-panel-scroll h3 { border-top: 1px solid var(--bbi-border); padding-top: 12px; font-size: 14px; }
 .image-panel-item { margin-bottom: 12px; }
 .image-panel-jump { border: 0; padding: 2px 0 4px; background: transparent; color: var(--bbi-accent); cursor: pointer; }

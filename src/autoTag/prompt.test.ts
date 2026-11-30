@@ -422,6 +422,7 @@ describe('auto tag prompt', () => {
     const last = messages[messages.length - 1];
     expect(last.role).toBe('user');
     expect(last.content).toContain('目标正文');
+    expect(last.content).toMatch(/--- 目标正文[^\n]*\n从下文提取已发生的可见画面事实和插图锚点。[^\n]*版式、分槽和输出结构按本轮任务与适用规范判断。\n\n/);
   });
 
   it('uses custom thinking when provided', async () => {
@@ -442,8 +443,7 @@ describe('auto tag prompt', () => {
     expect(messages.some(m => m.role === 'assistant')).toBe(false);
   });
 
-  // 思维链按后端各存一份。改 ComfyUI 那份不能影响 NAI——共用一份正是 V5 被要求填
-  // 「景别/环境光/邻接绑定」这类它的规范从未教过的字段的根因。
+  // 输出前检查清单按后端保存。
   it('picks the thinking checklist per backend and never crosses them over', async () => {
     const options: AutoTagSettings = {
       enabled: true,
@@ -463,9 +463,7 @@ describe('auto tag prompt', () => {
     try {
       const cases = [
         { backend: 'comfyui', model: oldModel, want: 'COMFY-CHECKLIST' },
-        // 单串分支的代表换成原版 NAI4:4.5 起走 Character Prompts 分支(自然语言是 4.5 引入的)
-        // ⚠ NAI4 已从 NAI_MODELS 撤下(设置页选不到了),但 prompt.ts 的单串分支与
-        // naiSpec/naiThinking 两个键都还在,故这条继续按字符串锁住分支归属。
+        // 用旧 NAI4 配置验证单串分支。
         { backend: 'nai', model: 'nai-diffusion-4-full', want: 'NAI-CHECKLIST' },
         { backend: 'nai', model: 'nai-diffusion-4-5-full', want: 'NAIV5-CHECKLIST' },
         { backend: 'nai', model: 'nai-diffusion-5-full', want: 'NAIV5-CHECKLIST' },

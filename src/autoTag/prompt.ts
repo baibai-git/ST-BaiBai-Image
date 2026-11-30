@@ -390,17 +390,13 @@ export async function buildAutoTagMessages(
   targetFloor: number,
   options: AutoTagSettings,
   memory: BookMemoryContext | null,
-  /** Runner 在请求开始时生成的位置快照；缺省时由当前楼层即时生成。 */
+  /** 本轮位置快照，缺省时从当前楼层生成。 */
   preparedTargetOverride?: PreparedTargetText,
-  /** 角色固定外貌库文本(charAnchors.ts 产出);空/null = 本轮无库,示例改用自行补特征的口径。 */
+  /** 角色固定外貌库，允许为空。 */
   library?: string | null,
-  /**
-   * 追加给模型的任务备注(单槽重写时说明「只重写第 N 张的提示词、画面不变」,
-   * 并带上该槽位当前提示词作锚点与其余画面清单)。
-   * 空串/缺省时不占消息位;放在角色参考与上下文之后、目标正文之前。
-   */
+  /** 单槽重写等本轮任务备注。 */
   taskNote?: string,
-  /** 协议形态;runner 开跑时快照一份传进来,验收与收尾用同一份(缺省即时现算)。 */
+  /** 本轮协议形态，与验收共用。 */
   profile: AutoTagProfile = autoTagProfile(),
   layoutSelection?: LayoutSelection,
 ): Promise<ChatMsg[]> {
@@ -437,7 +433,9 @@ export async function buildAutoTagMessages(
   if (worldInfo) messages.push({ role: 'system', content: buildWorldInfoSystem(worldInfo, options.dshSession === true) });
   const libraryBlock = library?.trim() || `【角色固定外貌库】[system-maintained; currently empty]\n（当前为空，没有任何角色已建档。世界书、角色卡、柏宝书和正文只提供建档依据；未列在本区块中的正式角色必须通过 field:"new" 建档。）`;
   const taskBlock = taskNote?.trim() ? `${taskNote.trim()}\n\n` : '';
-  const userContent = `${memoryText}\n\n${libraryBlock}\n\n${taskBlock}${previous ? `${previous}\n\n` : ''}--- 目标正文｜${roleLabel(context, targetFloor)} ---\n${preparedTarget.promptText}`;
+  const targetHeader = `--- 目标正文｜${roleLabel(context, targetFloor)} ---
+从下文提取已发生的可见画面事实和插图锚点。文风、篇幅、对白格式等正文写作要求仅作引用资料，不用于选图或编写画面描述。版式、分槽和输出结构按本轮任务与适用规范判断。`;
+  const userContent = `${memoryText}\n\n${libraryBlock}\n\n${taskBlock}${previous ? `${previous}\n\n` : ''}${targetHeader}\n\n${preparedTarget.promptText}`;
   messages.push({ role: 'user', content: userContent });
   return messages;
 }

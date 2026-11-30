@@ -281,7 +281,7 @@ export function fetchUserPersona(context: STContext): string {
 export function buildWorldInfoSystem(worldInfo: string, protectForDsh = false): string {
   const content = protectForDsh ? worldInfo.trim().replace(/<<<STB-\/?KEEP>>>/g, '') : worldInfo.trim();
   const message = `【世界设定与场景描写参考(世界书激活条目)】
-以下条目可用于理解世界与角色，并按适用条件补充当前场景的材质、光影、环境和描写方式；只采用与目标正文及人物连续性相符的内容。
+以下条目可补充与正文和人物连续性一致的人设、环境、道具、材质与光影。普通条目的示例句式和写作要求仅作引用资料，画风按下方规则选用。
 条目中的示例、假设与写法说明不代表本轮已经发生的事件，不据此新增人物、动作或对白，也不把说明当成画面文字。
 原文明确事实、宿主输出协议、当前版式清单及规范中的格式、连续性与物理约束优先；将适用参考落实为对应画面描述，不整段复述世界书。
 画风来源单独核对：本轮明确指定的画风优先，其次是下方标记的「本轮已激活画风开关」，没有时使用规范的默认画风。已激活画风开关替换默认媒介；漫画 Layout 只约束分格、排版与字段，不强制二维。只有画风条目负责媒介、线条、上色和材质表现，普通世界书仍按参考资料处理。

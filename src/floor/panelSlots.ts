@@ -12,10 +12,11 @@ export interface PanelSlot {
   excerpt: string;
 }
 
-export const imagePanel = reactive({ open: false, floor: null as number | null, revision: 0 });
+export const imagePanel = reactive({ open: false, floor: null as number | null, revision: 0, openRequest: 0 });
 
 export function openImagePanel(floor: number | null = null): void {
   imagePanel.floor = floor;
+  imagePanel.openRequest++;
   imagePanel.revision++;
   imagePanel.open = true;
 }
