@@ -62,6 +62,13 @@ export interface MessageExtraUpdate {
 }
 
 /**
+ * 要随正文一起写的 extra 键。可以是固定的一条,也可以是函数:后者在 buildNext **之后**、
+ * 基于此刻的消息现算,适合「写什么取决于 buildNext 算出了什么」的场景(选段插入要按
+ * 新旧 seq 对应关系平移图片存储,对应关系只有 buildNext 知道)。
+ */
+export type MessageExtraUpdates = MessageExtraUpdate | ((message: STMessage) => MessageExtraUpdate[]);
+
+/**
  * 判断槽位里的消息还是不是请求开始时那一条。
  *
  * 不用对象引用比对:别的插件改正文时常整体替换消息对象(chat[i] = {...chat[i], mes})，
@@ -76,7 +83,7 @@ function isSameMessage(message: STMessage, expected: STMessage): boolean {
 }
 
 /**
- * 以 compare-and-swap 方式修改消息正文和一个 extra 键。
+ * 以 compare-and-swap 方式修改消息正文和 extra 键。
  *
  * 身份检查(聊天 / 消息 / swipe)一致才落盘;正文内容本身**不**参与比对——正文由
  * buildNext 基于「落盘那一刻的真实正文」现算,别的插件在分析期间做的修改因此得以保留，
@@ -89,7 +96,7 @@ export async function applyMessageText(
   expectedChatId: string,
   expectedSwipeId: number | null,
   expectedMessage?: STMessage,
-  extraUpdate?: MessageExtraUpdate,
+  extraUpdate?: MessageExtraUpdates,
 ): Promise<ApplyMessageResult> {
   const context = getContext();
   if (!context?.saveChat) return 'unavailable';
@@ -103,16 +110,21 @@ export async function applyMessageText(
   // 编辑框开着时它才是正文的活口径(用户改了还没确认),落盘基底以它为准
   const nextText = buildNext(activeEditorText(floor) ?? message.mes);
   if (nextText === null) return 'build-failed';
+  // 先算完再动消息:函数式更新若抛错,正文还没被改,不留半写状态
+  const updates =
+    typeof extraUpdate === 'function' ? extraUpdate(message) : extraUpdate ? [extraUpdate] : [];
 
   const previousText = message.mes;
   const previousExtra = message.extra;
   const swipeId = currentSwipeId(message);
   const previousSwipeText = swipeId !== null ? message.swipes?.[swipeId] : undefined;
   setMessageText(message, nextText);
-  if (extraUpdate) {
+  if (updates.length) {
     const nextExtra = { ...(message.extra ?? {}) };
-    if (extraUpdate.value === undefined) delete nextExtra[extraUpdate.key];
-    else nextExtra[extraUpdate.key] = extraUpdate.value;
+    for (const update of updates) {
+      if (update.value === undefined) delete nextExtra[update.key];
+      else nextExtra[update.key] = update.value;
+    }
     message.extra = nextExtra;
   }
 

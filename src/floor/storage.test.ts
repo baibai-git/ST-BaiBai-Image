@@ -14,6 +14,7 @@ import {
   prepareImageForStorage,
   promptHash,
   readStore,
+  remapSlotSeqs,
   saveExternalImage,
   saveImageResult,
   sidecarFileName,
@@ -175,6 +176,38 @@ describe('store read helpers', () => {
     const message = fakeMessage();
     message.extra = { [BBI_IMAGE_EXTRA_KEY]: { '0': {} } };
     expect(readStore(message)).toEqual({ '0': {} });
+  });
+});
+
+describe('remapSlotSeqs', () => {
+  it('按 seqMap 平移旧槽位,超出映射的按新增数整体后移,其它 swipe 不动', () => {
+    let store = appendEntry({}, 0, 'a', fakeEntry({ generationId: 'a', slotSeq: 0 }));
+    store = appendEntry(store, 0, 'b', fakeEntry({ generationId: 'b', slotSeq: 1 }));
+    store = appendEntry(store, 0, 'orphan', fakeEntry({ generationId: 'orphan', slotSeq: 5 }));
+    store = appendEntry(store, 1, 'b', fakeEntry({ generationId: 'other-swipe', slotSeq: 1 }));
+    // 旧 0 → 0,旧 1 → 2(中间插了一张)
+    const next = remapSlotSeqs(store, 0, [0, 2], 1);
+
+    expect(latestEntry(next, 0, 'a', 0)?.generationId).toBe('a');
+    expect(latestEntry(next, 0, 'b', 2)?.generationId).toBe('b');
+    expect(latestEntry(next, 0, 'b', 1)).toBeNull();
+    expect(latestEntry(next, 0, 'orphan', 6)?.generationId).toBe('orphan');
+    expect(latestEntry(next, 1, 'b', 1)?.generationId).toBe('other-swipe');
+    // 不可变:原 store 原样
+    expect(latestEntry(store, 0, 'b', 1)?.generationId).toBe('b');
+  });
+
+  it('旧版无 slotSeq 的条目按槽位 0 平移', () => {
+    const store = appendEntry({}, 0, 'legacy', fakeEntry({ generationId: 'legacy' }));
+    const next = remapSlotSeqs(store, 0, [1], 1);
+    expect(latestEntry(next, 0, 'legacy', 1)?.generationId).toBe('legacy');
+    expect(latestEntry(next, 0, 'legacy', 0)).toBeNull();
+  });
+
+  it('什么都没动时返回原引用(runner 据此省掉一次写回)', () => {
+    const store = appendEntry({}, 0, 'a', fakeEntry({ slotSeq: 0 }));
+    expect(remapSlotSeqs(store, 0, [0], 1)).toBe(store);
+    expect(remapSlotSeqs(store, 3, [5], 1)).toBe(store);
   });
 });
 

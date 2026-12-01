@@ -28,3 +28,20 @@ export function isCollapsed(key: string, defaultCollapsed: boolean): boolean {
 export function setCollapsed(key: string, value: boolean): void {
   collapsed.set(key, value);
 }
+
+/**
+ * 楼层中间插入新 tag 后,把该楼该 swipe 的折叠态跟着平移(选段生成用,口径同
+ * storage.remapSlotSeqs)。prefix 是 `chatId|messageId|swipeId|`;新插入的槽位不继承任何
+ * 折叠态(回落默认值)。表是 reactive 的,卡片已挂载也会跟着刷新。
+ */
+export function remapCollapsedSeqs(prefix: string, seqMap: number[], added: number): void {
+  const moved: Array<[string, boolean]> = [];
+  for (const [key, value] of [...collapsed.entries()]) {
+    if (!key.startsWith(prefix)) continue;
+    const seq = Number(key.slice(prefix.length));
+    if (!Number.isInteger(seq)) continue;
+    collapsed.delete(key);
+    moved.push([`${prefix}${seq < seqMap.length ? seqMap[seq] : seq + added}`, value]);
+  }
+  for (const [key, value] of moved) collapsed.set(key, value);
+}
