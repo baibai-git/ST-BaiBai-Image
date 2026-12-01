@@ -483,6 +483,60 @@ describe('ST 当前预设生成（酒馆助手实验适配）', () => {
     });
   });
 
+  it('流式预设模式下，上游忽略 stream:true 直接返回完整非流式 JSON 时，从原始响应兜底提取正文而不误判空回复', async () => {
+    const upstream = {
+      id: 'chatcmpl-fallback',
+      model: 'gemini-4-hydrogen',
+      object: 'chat.completion',
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: 'assistant',
+            content: '<thinking>分析</thinking>\n{"images":[],"changes":[]}',
+          },
+          finish_reason: 'stop',
+        },
+      ],
+    };
+    const fetchSpy = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(JSON.stringify(upstream), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+    const channel = {
+      id: 'ch_s2',
+      name: '流式但上游回JSON',
+      url: 'https://api.example.com/v1',
+      key: 'secret',
+      model: 'gemini-4-hydrogen',
+      temperature: 1,
+      maxTokens: 8192,
+      timeoutSec: 60,
+      stream: true,
+      excludeParams: [],
+      reasoningEffort: '',
+    };
+    vi.stubGlobal('TavernHelper', {
+      generate: vi.fn(async (config: Record<string, any>) => {
+        // 模拟 TH 发 stream:true，但上游返回纯 JSON 导致 TH 的 EventSourceStream 读不到任何 data: 块而返回空串
+        await fetch('/api/backends/chat-completions/generate', {
+          method: 'POST',
+          body: JSON.stringify({ stream: true, messages: [{ role: 'user', content: config.user_input }] }),
+        });
+        return { content: '' };
+      }),
+    });
+
+    await expect(requestViaPreset('任务', { channel })).resolves.toBe(
+      '<thinking>分析</thinking>\n{"images":[],"changes":[]}',
+    );
+    expect(h.finishLlm).toHaveBeenCalledTimes(1);
+    expect(h.failLlm).not.toHaveBeenCalled();
+  });
+
   it('开启压缩系统消息把扫描锚点拼进合并 system 块时，只挖除扫描段并保留预设主体', async () => {
     const generate = vi.fn(async (config: Record<string, any>) => {
       const promptReady = h.on.mock.calls.find(call => call[0] === 'chat_completion_prompt_ready')?.[1];

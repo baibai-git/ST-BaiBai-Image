@@ -586,47 +586,84 @@ async function requestCompletionAtUrl(
  * ST 的 generate 端点在 stream=true 时透传上游 SSE:每行 `data: {json}`,以 `data: [DONE]` 结束。
  * 推理模型的思维链增量(delta.reasoning 等)单独缓冲:只有 content 全空时才回退用它,
  * 避免在 content 正常时把思维链混进正文。
+ *
+ * 兼容异常上游:部分中转站(或特定模型)会忽略 `stream: true`,直接返回完整的非流式 JSON
+ * (如 `object: "chat.completion"`),且 ST 的 forwardFetchResponse 透传时可能不带 Content-Type。
+ * 当整个流未解析到任何 `data:` 行时,若原始响应体本身是合法 JSON,自动回退按非流式 JSON 提取内容。
  */
 export async function readSseContent(resp: Response): Promise<string> {
   const reader = resp.body?.getReader();
   if (!reader) {
     // 无法流式读取(理论上不会):退回当作整体 JSON 处理
     const data = await resp.json().catch(() => null);
+    if (data?.error) throw new ApiError(data.error.message || '副 API 返回错误');
     return data ? extractContent(data) : '';
   }
   const decoder = new TextDecoder();
   let buf = '';
+  let rawAll = '';
+  let seenDataLine = false;
   let out = '';
   let reasoningOut = '';
+
+  const processLine = (line: string) => {
+    const t = line.trim();
+    if (!t || !t.startsWith('data:')) return;
+    seenDataLine = true;
+    const payload = t.slice(5).trim();
+    if (payload === '[DONE]') return;
+    try {
+      const json = JSON.parse(payload);
+      if (json?.error) throw new ApiError(json.error.message || '副 API 返回错误');
+      const choice = json?.choices?.[0];
+      const src = choice?.delta ?? choice?.message;
+      const piece = textOf(src?.content) || textOf(choice?.text);
+      if (piece) out += piece;
+      const reasoningPiece =
+        textOf(src?.reasoning) || textOf(src?.reasoning_content) || textOf(src?.thinking);
+      if (reasoningPiece) reasoningOut += reasoningPiece;
+    } catch (e) {
+      if (e instanceof ApiError) throw e;
+      // 单行解析失败忽略(可能是注释行/心跳)
+    }
+  };
+
   for (; ;) {
     const { done, value } = await reader.read();
     if (done) break;
-    buf += decoder.decode(value, { stream: true });
+    const chunk = decoder.decode(value, { stream: true });
+    if (!seenDataLine) rawAll += chunk;
+    buf += chunk;
     // 按行解析,保留最后一段不完整的行到下次
     const lines = buf.split('\n');
     buf = lines.pop() ?? '';
-    for (const line of lines) {
-      const t = line.trim();
-      if (!t || !t.startsWith('data:')) continue;
-      const payload = t.slice(5).trim();
-      if (payload === '[DONE]') continue;
+    for (const line of lines) processLine(line);
+  }
+  const tail = decoder.decode();
+  if (tail) {
+    if (!seenDataLine) rawAll += tail;
+    buf += tail;
+  }
+  if (buf) processLine(buf);
+
+  const streamed = out.trim() || reasoningOut.trim();
+  if (streamed) return streamed;
+
+  // 未收到任何 SSE `data:` 行时,兼容「要流式却回了非流式 JSON」的上游中转站。
+  if (!seenDataLine) {
+    const trimmed = rawAll.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      let json: any = null;
       try {
-        const json = JSON.parse(payload);
-        if (json?.error) throw new ApiError(json.error.message || '副 API 返回错误');
-        const choice = json?.choices?.[0];
-        const src = choice?.delta ?? choice?.message;
-        const piece = textOf(src?.content) || textOf(choice?.text);
-        if (piece) out += piece;
-        const reasoningPiece =
-          textOf(src?.reasoning) || textOf(src?.reasoning_content) || textOf(src?.thinking);
-        if (reasoningPiece) reasoningOut += reasoningPiece;
-      } catch (e) {
-        if (e instanceof ApiError) throw e;
-        // 单行解析失败忽略(可能是注释行/心跳)
+        json = JSON.parse(trimmed);
+      } catch {
+        // 非 JSON 文本忽略
       }
+      if (json?.error) throw new ApiError(json.error.message || '副 API 返回错误');
+      if (json) return extractContent(json);
     }
   }
-  return out.trim() || reasoningOut.trim();
+  return '';
 }
 
 /** 把可能是 string / content-parts 数组 / 其他类型的值转成文本;非字符串成分一律丢弃。 */
@@ -1167,7 +1204,9 @@ export async function requestViaPreset(
     rawApiResult = await readRawApiResponse(generationId);
     if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     // 与独立请求的 extractContent 同口径:正文优先,正文空才回退 reasoning,绝不把两者混拼。
-    const content = extractPresetResultContent(result);
+    // 兜底:部分中转站会忽略 stream:true 直接返回非流式 JSON,导致酒馆助手的 EventSourceStream
+    // 读不到任何 SSE 块而返回空串;此时从克隆的原始上游非流式 JSON 响应中兜底提取正文。
+    const content = extractPresetResultContent(result) || extractPresetRawApiFallback(rawApiResult);
     if (!content) {
       console.warn('[柏宝绘] 预设请求的正文与 reasoning 均为空', result);
       throw new ApiError('空回复');
@@ -1411,6 +1450,19 @@ function extractPresetResultContent(result: unknown): string {
   if (!result || typeof result !== 'object') return '';
   const data = result as { content?: unknown; reasoning?: unknown };
   return textOf(data.content).trim() || textOf(data.reasoning).trim();
+}
+
+/**
+ * 预设模式兜底提取:当上游忽略 stream:true 返回非流式 JSON(或 TH 的流式/清洗层未提取到正文)时,
+ * 从克隆的原始非流式上游 JSON 响应中按 extractContent 规则取正文。
+ * 刻意跳过 readClonedRawApiPayload 汇总出的 SSE 诊断对象(`stream === true`):
+ * 真正的 SSE 流式响应若被审查截断只剩半段 reasoning,仍按空回复失败并在历史里展示完整诊断。
+ */
+function extractPresetRawApiFallback(rawApiResult: unknown): string {
+  if (!rawApiResult || typeof rawApiResult !== 'object') return '';
+  const record = rawApiResult as { stream?: unknown; error?: unknown };
+  if (record.stream === true || record.error) return '';
+  return extractContent(rawApiResult);
 }
 
 /** 从消息数组提取带任意关联标记的真实提示词,并剥除内部标记。 */

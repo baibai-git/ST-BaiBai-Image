@@ -8,11 +8,28 @@ import {
   runNaiWithRetry,
   type NaiRetryInfo,
 } from '@/backends/naiRateLimit';
+import { preparePreciseRefImage } from '@/backends/preciseRefImage';
+import {
+  clampPreciseRefFidelity,
+  clampPreciseRefStrength,
+  loadPreciseRefData,
+  PRECISE_REF_MAX_COUNT,
+  PRECISE_REF_MAX_STRENGTH_V45,
+  PRECISE_REF_MAX_STRENGTH_V5,
+} from '@/backends/preciseRefStore';
 import { parseSize, pickSize, type Orientation } from '@/backends/size';
 import { clampVibeStrength, loadVibeData } from '@/backends/vibeStore';
-import type { GenerationArtist, GenerationMeta, GenerationParams, GenerationVibe } from '@/generationMeta';
+import type {
+  GenerationArtist,
+  GenerationMeta,
+  GenerationParams,
+  GenerationPreciseRef,
+  GenerationVibe,
+} from '@/generationMeta';
 import type {
   NaiArtistPreset,
+  NaiPreciseRef,
+  NaiPreciseRefType,
   NaiRunConfig,
   NaiVibe,
   NaiVibeData,
@@ -148,6 +165,81 @@ export function naiFixedSettings(model: string): NaiFixedSettings | null {
  */
 export function naiSupportsVibes(model: string): boolean {
   return isNai3(model) || isNai4Family(model);
+}
+
+/** 某模型的精准参考(Precise Reference)能力表,与 novelai.net/image 现网模型表同口径。 */
+export interface NaiPreciseRefCaps {
+  /** 是否支持精准参考(4.5 Full/Curated 与 V5 Full/Curated 支持;V5 Medium 档 / NAI3 / NAI4 不支持)。 */
+  supported: boolean;
+  /** 是否支持「服装(costume)」类型及「优先相同服装」开关(仅 V5 支持)。 */
+  outfit: boolean;
+  /** 是否支持「忠实度(fidelity)」(仅 V4.5 支持;V5 无此滑块,固定发 secondary_strength = 0)。 */
+  fidelity: boolean;
+  /** 强度滑块上限:V5 为 5,V4.5 为 1。 */
+  maxStrength: number;
+  /** 图片预处理策略:V4.5 走 contain+黑边 letterbox,V5 走 97 桶 cover+居中裁切。 */
+  imageMode: 'v45' | 'v5' | null;
+}
+
+/**
+ * 该模型是否支持精准参考。
+ * ⚠ `nai-diffusion-5-full-medium` 官方要求必须切 High 档(否则服务端 400 / 强制回落 High),
+ *    这里明确判定不支持并在界面提示用户切换为 NAI 5 Full。
+ */
+export function naiSupportsPreciseRef(model: string): boolean {
+  if (naiFixedSettings(model)) return false;
+  return isNai45(model) || isNai5(model);
+}
+
+export function naiPreciseRefCaps(model: string): NaiPreciseRefCaps {
+  if (!naiSupportsPreciseRef(model)) {
+    return { supported: false, outfit: false, fidelity: false, maxStrength: 1, imageMode: null };
+  }
+  if (isNai5(model)) {
+    return {
+      supported: true,
+      outfit: true,
+      fidelity: false,
+      maxStrength: PRECISE_REF_MAX_STRENGTH_V5,
+      imageMode: 'v5',
+    };
+  }
+  return {
+    supported: true,
+    outfit: false,
+    fidelity: true,
+    maxStrength: PRECISE_REF_MAX_STRENGTH_V45,
+    imageMode: 'v45',
+  };
+}
+
+/**
+ * 把「参考类型 + 优先相同服装」映射为官方 `base_caption`(含不对称映射):
+ * - V5:
+ *   - character + preferSameOutfit=false → 'character'
+ *   - character + preferSameOutfit=true  → 'character_mainoutfit'
+ *   - character&style + preferSameOutfit=false → 'character&style_anyoutfit'
+ *   - character&style + preferSameOutfit=true  → 'character&style'
+ *   - style   → 'style'
+ *   - costume → 'costume'
+ * - V4.5:
+ *   - costume → null(不支持,由调用方跳过)
+ *   - 其余一律降级为不带服装后缀的基础值('character' / 'character&style' / 'style')。
+ */
+export function resolvePreciseRefCaption(
+  refType: NaiPreciseRefType,
+  preferSameOutfit: boolean,
+  model: string,
+): string | null {
+  const caps = naiPreciseRefCaps(model);
+  if (!caps.supported) return null;
+  if (refType === 'costume') return caps.outfit ? 'costume' : null;
+  if (refType === 'style') return 'style';
+  if (refType === 'character') {
+    return caps.outfit && preferSameOutfit ? 'character_mainoutfit' : 'character';
+  }
+  // character&style
+  return caps.outfit && !preferSameOutfit ? 'character&style_anyoutfit' : 'character&style';
 }
 
 const NAI_V5_SAMPLERS = new Set([
@@ -547,6 +639,147 @@ function vibeUsage(vibe: NaiVibe, effectiveStrength: number): GenerationVibe {
   };
 }
 
+export interface PreciseRefSkipped {
+  name: string;
+  reason: 'unsupported_model' | 'unsupported_outfit' | 'missing_image' | 'over_limit';
+}
+
+export interface PreciseRefApplication {
+  /** 实际叠加进 parameters 的精准参考(供随图元信息快照)。 */
+  applied: GenerationPreciseRef[];
+  /** 因模型不支持 / V4.5 不支持服装参考 / 缺图 / 超出 16 张上限而被跳过的条目。 */
+  skipped: PreciseRefSkipped[];
+  /** 传给 multipart 打包器的有序 PNG base64(索引与 director_reference_images_cached 一一对应)。 */
+  images: string[];
+}
+
+/**
+ * 把方案勾选的精准参考叠加进 parameters(纯函数,图片预处理由调用方预先准备好)。
+ *
+ * 与官方 novelai.net/image 对齐:
+ * - 写入 `director_reference_descriptions` / `director_reference_information_extracted` /
+ *   `director_reference_strength_values` / `director_reference_secondary_strength_values` /
+ *   `director_reference_images_cached`;
+ * - V5 强制 `fidelity = 1`(secondary_strength = 0),强度允许 0–5;
+ * - V4.5 跳过 `costume`,强度夹紧到 0–1,secondary_strength = `1 - fidelity`;
+ * - 单次请求最多 16 张(超出部分记为 over_limit 跳过)。
+ */
+export function applyPreciseRefs(
+  params: JsonObject,
+  nai: NaiRunConfig,
+  imagesById: ReadonlyMap<string, string>,
+): PreciseRefApplication {
+  const active = nai.preciseRefs ?? [];
+  if (!active.length) return { applied: [], skipped: [], images: [] };
+  const caps = naiPreciseRefCaps(nai.model);
+  if (!caps.supported) {
+    return {
+      applied: [],
+      skipped: active.map(r => ({ name: r.name, reason: 'unsupported_model' })),
+      images: [],
+    };
+  }
+
+  const applied: GenerationPreciseRef[] = [];
+  const skipped: PreciseRefSkipped[] = [];
+  const descriptions: Array<{ caption: { base_caption: string; char_captions: [] }; legacy_uc: false }> = [];
+  const infoExtracted: number[] = [];
+  const strengths: number[] = [];
+  const secondaryStrengths: number[] = [];
+  const cached: Array<{ cache_secret_key: string; data: string }> = [];
+  const images: string[] = [];
+
+  for (const ref of active) {
+    const caption = resolvePreciseRefCaption(ref.refType, ref.preferSameOutfit, nai.model);
+    if (!caption) {
+      skipped.push({ name: ref.name, reason: 'unsupported_outfit' });
+      continue;
+    }
+    if (applied.length >= PRECISE_REF_MAX_COUNT) {
+      skipped.push({ name: ref.name, reason: 'over_limit' });
+      continue;
+    }
+    const image = imagesById.get(ref.id);
+    if (!image) {
+      skipped.push({ name: ref.name, reason: 'missing_image' });
+      continue;
+    }
+    const strength = clampPreciseRefStrength(ref.strength, 1, caps.maxStrength);
+    const fidelity = caps.fidelity ? clampPreciseRefFidelity(ref.fidelity, 1) : 1;
+    const secondary = Math.round((1 - fidelity) * 1e6) / 1e6;
+    const idx = images.length;
+    images.push(image);
+    cached.push({ cache_secret_key: randomUuid(), data: `director_ref_${idx}` });
+    descriptions.push({ caption: { base_caption: caption, char_captions: [] }, legacy_uc: false });
+    infoExtracted.push(1);
+    strengths.push(strength);
+    secondaryStrengths.push(secondary);
+    applied.push({ id: ref.id, name: ref.name, caption, strength, fidelity });
+  }
+
+  if (applied.length) {
+    params.director_reference_descriptions = descriptions;
+    params.director_reference_information_extracted = infoExtracted;
+    params.director_reference_strength_values = strengths;
+    params.director_reference_secondary_strength_values = secondaryStrengths;
+    params.director_reference_images_cached = cached;
+  }
+
+  return { applied, skipped, images };
+}
+
+/**
+ * 把请求体编码成 fetch 可直接发送的 body 与 headers:
+ * - 无精准参考时维持纯 `application/json`(保持对老式第三方转发站的 100% 向后兼容);
+ * - 有精准参考时按官方现网协议打包为 `multipart/form-data`:
+ *   `request` JSON Blob + `director_ref_0`, `director_ref_1`, ... 二进制 PNG 分段
+ *   (相同图片内容复用同一个字段名去重,同官方前端 `eL`)。
+ */
+export function buildNaiRequestInit(
+  body: JsonObject,
+  directorRefImages: readonly string[],
+  apiKey: string,
+): { headers: Record<string, string>; body: string | FormData } {
+  const auth = `Bearer ${apiKey.trim()}`;
+  if (!directorRefImages.length) {
+    return {
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: auth,
+      },
+      body: JSON.stringify(body),
+    };
+  }
+  const cloned = JSON.parse(JSON.stringify(body)) as JsonObject;
+  const params = cloned.parameters as JsonObject | undefined;
+  const cached = params?.director_reference_images_cached as
+    | Array<{ cache_secret_key: string; data: string }>
+    | undefined;
+  const form = new FormData();
+  const dedup = new Map<string, string>();
+  if (cached) {
+    for (let i = 0; i < cached.length; i++) {
+      const b64 = directorRefImages[i];
+      if (!b64) continue;
+      let partName = dedup.get(b64);
+      if (!partName) {
+        partName = `director_ref_${i}`;
+        const bytes = base64ToUint8(b64);
+        const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+        form.append(partName, new Blob([buffer], { type: 'image/png' }));
+        dedup.set(b64, partName);
+      }
+      cached[i].data = partName;
+    }
+  }
+  form.append('request', new Blob([JSON.stringify(cloned)], { type: 'application/json' }));
+  // 不手动填 Content-Type:浏览器会自动生成带 boundary 的 multipart/form-data
+  return {
+    headers: { Authorization: auth },
+    body: form,
+  };
+}
+
 /* ============ 网络请求 ============ */
 
 async function naiHttpError(resp: Response, label: string): Promise<NaiError> {
@@ -621,12 +854,45 @@ export function unzipNaiImage(buffer: ArrayBuffer): { base64: string; filename: 
 /** generateNaiImage 的完整产出：图片 + 随图记录的元信息。 */
 export interface NaiImageOutput {
   result: ComfyImageResult;
-  /** 不在 tag 文本里的那部分配方（画师串 / vibe / 采样参数 / 模型无关字段）。 */
-  usage: Pick<GenerationMeta, 'positive' | 'negative' | 'width' | 'height' | 'artist' | 'vibes' | 'params'>;
+  /** 不在 tag 文本里的那部分配方（画师串 / vibe / 精准参考 / 采样参数 / 模型无关字段）。 */
+  usage: Pick<
+    GenerationMeta,
+    'positive' | 'negative' | 'width' | 'height' | 'artist' | 'vibes' | 'preciseRefs' | 'params'
+  >;
+}
+
+function summarizePreciseRefSkips(skipped: readonly PreciseRefSkipped[], model: string): string {
+  const byReason = new Map<PreciseRefSkipped['reason'], string[]>();
+  for (const item of skipped) {
+    const list = byReason.get(item.reason) ?? [];
+    list.push(item.name);
+    byReason.set(item.reason, list);
+  }
+  const parts: string[] = [];
+  const unsupported = byReason.get('unsupported_model');
+  if (unsupported?.length) {
+    const hint = naiFixedSettings(model)
+      ? 'Medium 档不支持精准参考(请切换为 NAI 5 Full)'
+      : '当前模型不支持精准参考';
+    parts.push(`「${unsupported.join('、')}」因${hint}已跳过`);
+  }
+  const outfit = byReason.get('unsupported_outfit');
+  if (outfit?.length) {
+    parts.push(`「${outfit.join('、')}」为服装参考,当前模型不支持已跳过`);
+  }
+  const overLimit = byReason.get('over_limit');
+  if (overLimit?.length) {
+    parts.push(`「${overLimit.join('、')}」超出最多 ${PRECISE_REF_MAX_COUNT} 张上限已跳过`);
+  }
+  const missing = byReason.get('missing_image');
+  if (missing?.length) {
+    parts.push(`「${missing.join('、')}」读取图片失败已跳过`);
+  }
+  return parts.join('；');
 }
 
 /**
- * 生图。返回图片与本次实际使用的画师串/vibe/采样参数。
+ * 生图。返回图片与本次实际使用的画师串/vibe/精准参考/采样参数。
  *
  * 429/5xx/网络级失败会自动退避重试(backends/naiRateLimit.ts);配置类错误
  * (key 错、订阅过期、参数非法)立刻抛出,不做无谓重试。onRetry 用于把退避过程
@@ -644,50 +910,85 @@ export async function generateNaiImage(
   // 画师串在发请求时解析一次，快照下来随图落盘：事后配方被删/改名也不丢。
   const artist = naiArtistUsage(nai);
   const params = buildNaiParameters(nai, values);
-  const activeVibes = naiSupportsVibes(nai.model) ? nai.vibes : [];
-  const loaded = new Map<string, NaiVibeData>();
-  for (const vibe of activeVibes) {
-    try {
-      const data = await loadVibeData(vibe);
-      loaded.set(
-        vibe.id,
-        isNai3(nai.model)
-          ? data
-          : {
-              image: '',
-              thumbnail: '',
-              encodings: data.encodings,
-            },
-      );
-    } catch (error) {
-      console.warn(`[柏宝绘] 读取 vibe「${vibe.name}」失败:`, error);
+
+  // 1) 精准参考(Precise Reference):先加载并按模型预处理图片
+  const prCaps = naiPreciseRefCaps(nai.model);
+  const configuredRefs = nai.preciseRefs ?? [];
+  const preparedRefImages = new Map<string, string>();
+  if (prCaps.supported && prCaps.imageMode && configuredRefs.length) {
+    let loadedCount = 0;
+    for (const ref of configuredRefs) {
+      if (loadedCount >= PRECISE_REF_MAX_COUNT) break;
+      if (!resolvePreciseRefCaption(ref.refType, ref.preferSameOutfit, nai.model)) continue;
+      try {
+        const data = await loadPreciseRefData(ref);
+        const prepared = await preparePreciseRefImage(data.image, prCaps.imageMode);
+        preparedRefImages.set(ref.id, prepared);
+        loadedCount++;
+      } catch (error) {
+        console.warn(`[柏宝绘] 读取/处理精准参考「${ref.name}」失败:`, error);
+      }
     }
   }
-  const { applied, skipped } = applyVibes(params, nai, loaded);
-  if (skipped.length) {
-    const reason = naiSupportsVibes(nai.model) ? '缺当前模型编码' : '当前模型不支持 Vibe Transfer';
-    console.warn(`[柏宝绘] 以下 vibe 因${reason}被跳过:`, skipped);
-    toastr.warning(`vibe「${skipped.join('、')}」${reason},已跳过`, '柏宝绘');
+  const prResult = applyPreciseRefs(params, nai, preparedRefImages);
+  if (prResult.skipped.length) {
+    const summary = summarizePreciseRefSkips(prResult.skipped, nai.model);
+    console.warn(`[柏宝绘] 精准参考跳过: ${summary}`);
+    toastr.warning(`精准参考${summary}`, '柏宝绘');
   }
 
-  const body = {
+  // 2) Vibe Transfer:官方规定 4.5 下精准参考与 Vibe 互斥(有精准参考时跳过 Vibe)
+  const prExclusive = prResult.applied.length > 0;
+  let appliedVibes: GenerationVibe[] = [];
+  if (prExclusive && nai.vibes.length && naiSupportsVibes(nai.model)) {
+    const names = nai.vibes.map(v => v.name).join('、');
+    console.warn(`[柏宝绘] 已启用精准参考,与 Vibe 互斥,已跳过 Vibe: ${names}`);
+    toastr.warning(`精准参考与 Vibe 互斥,本次已跳过 Vibe「${names}」`, '柏宝绘');
+  } else {
+    const activeVibes = naiSupportsVibes(nai.model) ? nai.vibes : [];
+    const loaded = new Map<string, NaiVibeData>();
+    for (const vibe of activeVibes) {
+      try {
+        const data = await loadVibeData(vibe);
+        loaded.set(
+          vibe.id,
+          isNai3(nai.model)
+            ? data
+            : {
+                image: '',
+                thumbnail: '',
+                encodings: data.encodings,
+              },
+        );
+      } catch (error) {
+        console.warn(`[柏宝绘] 读取 vibe「${vibe.name}」失败:`, error);
+      }
+    }
+    const { applied, skipped } = applyVibes(params, nai, loaded);
+    appliedVibes = applied;
+    if (skipped.length) {
+      const reason = naiSupportsVibes(nai.model) ? '缺当前模型编码' : '当前模型不支持 Vibe Transfer';
+      console.warn(`[柏宝绘] 以下 vibe 因${reason}被跳过:`, skipped);
+      toastr.warning(`vibe「${skipped.join('、')}」${reason},已跳过`, '柏宝绘');
+    }
+  }
+
+  const body: JsonObject = {
     input: fullPositivePrompt(nai, values.prompt, values.nl),
     model: nai.model,
     action: 'generate',
     parameters: params,
     use_new_shared_trial: true,
   };
-  // 只把「发请求 + 解包」包进重试:上面拼参数、读 vibe 数据的活是一次性的,
-  // 重跑它们既白费功夫,也会把 vibe 缺编码的 toastr 警告重复弹出来。
+  // 只把「发请求 + 解包」包进重试:上面拼参数、读参考图/vibe 的活是一次性的,
+  // 重跑它们既白费功夫,也会把跳过提示重复弹出来。
   const result = await runNaiWithRetry(
     async () => {
+      const req = buildNaiRequestInit(body, prResult.images, nai.key);
       const resp = await fetch(naiEndpoint(nai.url, 'generate-image'), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${nai.key.trim()}`,
-        },
-        body: JSON.stringify(body),
+        headers: req.headers,
+        body: req.body,
         signal,
       });
       if (!resp.ok) throw await naiHttpError(resp, 'NAI 生图失败');
@@ -713,7 +1014,8 @@ export async function generateNaiImage(
       width: params.width as number,
       height: params.height as number,
       artist,
-      vibes: applied,
+      vibes: appliedVibes,
+      ...(prResult.applied.length ? { preciseRefs: prResult.applied } : {}),
       params: naiParamsSnapshot(params, nai),
     },
   };

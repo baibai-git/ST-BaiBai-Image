@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  applyPreciseRefs,
   applyVibes,
   buildNaiParameters,
+  buildNaiRequestInit,
   BUILTIN_NAI_ARTISTS,
   fullNegativePrompt,
   fullPositivePrompt,
@@ -12,17 +14,27 @@ import {
   naiDefaultUndesired,
   naiEndpoint,
   naiFixedSettings,
+  naiPreciseRefCaps,
   naiRandomSeed,
   naiSupportsCharacterPrompts,
+  naiSupportsPreciseRef,
   naiSupportsVibes,
   parseNaiv4vibe,
   parseResolution,
+  resolvePreciseRefCaption,
   skipCfgAboveSigma,
   unzipNaiImage,
   vibeModelKey,
   NaiError,
 } from '@/backends/nai';
-import type { NaiArtistPreset, NaiModel, NaiRunConfig, NaiVibe, NaiVibeData } from '@/state/settings';
+import type {
+  NaiArtistPreset,
+  NaiModel,
+  NaiPreciseRef,
+  NaiRunConfig,
+  NaiVibe,
+  NaiVibeData,
+} from '@/state/settings';
 import { strToU8, zipSync } from 'fflate';
 
 /** 一次请求的已解析配置(effectiveNai 的产物);后端只认它,不碰 settings。 */
@@ -656,5 +668,198 @@ describe('内置画师串配方(只读、随版本更新、不进 settings)', ()
     expect(isBuiltinNaiArtist('bi_default')).toBe(true);
     expect(isBuiltinNaiArtist('art_abc')).toBe(false);
     expect(isBuiltinNaiArtist('')).toBe(false);
+  });
+});
+
+function preciseRef(overrides: Partial<NaiPreciseRef> = {}): NaiPreciseRef {
+  return {
+    id: 'p1',
+    name: '阿黛尔',
+    dataPath: '/user/files/p1.json',
+    thumbnailPath: '/user/files/p1.jpg',
+    enabled: true,
+    refType: 'character&style',
+    preferSameOutfit: true,
+    strength: 1,
+    fidelity: 1,
+    matchName: '',
+    group: '',
+    ...overrides,
+  };
+}
+
+describe('Precise Reference(精准参考)能力表与 caption 映射', () => {
+  it('4.5 与 V5 Full/Curated 支持,V5 Medium 档及旧模型不支持', () => {
+    expect(naiSupportsPreciseRef('nai-diffusion-5-full')).toBe(true);
+    expect(naiSupportsPreciseRef('nai-diffusion-5-curated')).toBe(true);
+    expect(naiSupportsPreciseRef('nai-diffusion-4-5-full')).toBe(true);
+    expect(naiSupportsPreciseRef('nai-diffusion-4-5-curated')).toBe(true);
+    expect(naiSupportsPreciseRef('nai-diffusion-5-full-medium')).toBe(false);
+    expect(naiSupportsPreciseRef('nai-diffusion-4-full')).toBe(false);
+    expect(naiSupportsPreciseRef('nai-diffusion-3')).toBe(false);
+
+    expect(naiPreciseRefCaps('nai-diffusion-5-full')).toEqual({
+      supported: true,
+      outfit: true,
+      fidelity: false,
+      maxStrength: 5,
+      imageMode: 'v5',
+    });
+    expect(naiPreciseRefCaps('nai-diffusion-4-5-full')).toEqual({
+      supported: true,
+      outfit: false,
+      fidelity: true,
+      maxStrength: 1,
+      imageMode: 'v45',
+    });
+  });
+
+  it('V5 不对称 base_caption 映射与 V4.5 降级口径完全对齐官方', () => {
+    // V5
+    expect(resolvePreciseRefCaption('character', false, 'nai-diffusion-5-full')).toBe('character');
+    expect(resolvePreciseRefCaption('character', true, 'nai-diffusion-5-full')).toBe('character_mainoutfit');
+    expect(resolvePreciseRefCaption('character&style', false, 'nai-diffusion-5-full')).toBe(
+      'character&style_anyoutfit',
+    );
+    expect(resolvePreciseRefCaption('character&style', true, 'nai-diffusion-5-full')).toBe('character&style');
+    expect(resolvePreciseRefCaption('style', true, 'nai-diffusion-5-full')).toBe('style');
+    expect(resolvePreciseRefCaption('costume', true, 'nai-diffusion-5-full')).toBe('costume');
+
+    // V4.5: 无服装后缀,costume 跳过返回 null
+    expect(resolvePreciseRefCaption('character', true, 'nai-diffusion-4-5-full')).toBe('character');
+    expect(resolvePreciseRefCaption('character&style', false, 'nai-diffusion-4-5-full')).toBe('character&style');
+    expect(resolvePreciseRefCaption('style', false, 'nai-diffusion-4-5-full')).toBe('style');
+    expect(resolvePreciseRefCaption('costume', true, 'nai-diffusion-4-5-full')).toBeNull();
+
+    // 不支持的模型返回 null
+    expect(resolvePreciseRefCaption('character', true, 'nai-diffusion-5-full-medium')).toBeNull();
+  });
+});
+
+describe('applyPreciseRefs', () => {
+  it('V5 写入 5 个 director_reference_* 字段:支持强度 > 1、服装参考与固定 secondary = 0', () => {
+    const s = nai({
+      model: 'nai-diffusion-5-full',
+      preciseRefs: [
+        preciseRef({ id: 'p1', name: '角色A', refType: 'character', preferSameOutfit: true, strength: 1.8, fidelity: 0.3 }),
+        preciseRef({ id: 'p2', name: '礼服', refType: 'costume', strength: 2.5 }),
+      ],
+    });
+    const params = buildNaiParameters(s, { prompt: '1girl', seed: 1 });
+    const res = applyPreciseRefs(
+      params,
+      s,
+      new Map([
+        ['p1', 'AAAA'],
+        ['p2', 'BBBB'],
+      ]),
+    );
+    expect(res.skipped).toEqual([]);
+    expect(res.images).toEqual(['AAAA', 'BBBB']);
+    expect(res.applied).toEqual([
+      { id: 'p1', name: '角色A', caption: 'character_mainoutfit', strength: 1.8, fidelity: 1 },
+      { id: 'p2', name: '礼服', caption: 'costume', strength: 2.5, fidelity: 1 },
+    ]);
+    expect(params.director_reference_descriptions).toEqual([
+      { caption: { base_caption: 'character_mainoutfit', char_captions: [] }, legacy_uc: false },
+      { caption: { base_caption: 'costume', char_captions: [] }, legacy_uc: false },
+    ]);
+    expect(params.director_reference_information_extracted).toEqual([1, 1]);
+    expect(params.director_reference_strength_values).toEqual([1.8, 2.5]);
+    // V5 忽略 fidelity,始终发 0
+    expect(params.director_reference_secondary_strength_values).toEqual([0, 0]);
+    const cached = params.director_reference_images_cached as Array<{ cache_secret_key: string; data: string }>;
+    expect(cached.map(c => c.data)).toEqual(['director_ref_0', 'director_ref_1']);
+    expect(cached.every(c => !!c.cache_secret_key)).toBe(true);
+  });
+
+  it('V4.5 跳过服装参考、强度夹紧到 1、secondary_strength = 1 - fidelity', () => {
+    const s = nai({
+      model: 'nai-diffusion-4-5-full',
+      preciseRefs: [
+        preciseRef({ id: 'p1', name: '角色A', refType: 'character&style', preferSameOutfit: false, strength: 3, fidelity: 0.7 }),
+        preciseRef({ id: 'p2', name: '礼服', refType: 'costume', strength: 1 }),
+      ],
+    });
+    const params = buildNaiParameters(s, { prompt: '1girl', seed: 1 });
+    const res = applyPreciseRefs(
+      params,
+      s,
+      new Map([
+        ['p1', 'AAAA'],
+        ['p2', 'BBBB'],
+      ]),
+    );
+    expect(res.skipped).toEqual([{ name: '礼服', reason: 'unsupported_outfit' }]);
+    expect(res.applied).toEqual([
+      { id: 'p1', name: '角色A', caption: 'character&style', strength: 1, fidelity: 0.7 },
+    ]);
+    expect(params.director_reference_strength_values).toEqual([1]);
+    expect(params.director_reference_secondary_strength_values).toEqual([0.3]);
+  });
+
+  it('V5 Medium 档整批跳过且不污染 parameters', () => {
+    const s = nai({
+      model: 'nai-diffusion-5-full-medium',
+      preciseRefs: [preciseRef({ id: 'p1', name: '角色A' })],
+    });
+    const params = buildNaiParameters(s, { prompt: '1girl', seed: 1 });
+    const res = applyPreciseRefs(params, s, new Map([['p1', 'AAAA']]));
+    expect(res.applied).toEqual([]);
+    expect(res.skipped).toEqual([{ name: '角色A', reason: 'unsupported_model' }]);
+    expect(params.director_reference_descriptions).toBeUndefined();
+    expect(params.director_reference_images_cached).toBeUndefined();
+  });
+
+  it('单次最多 16 张,超出部分标记 over_limit 跳过', () => {
+    const refs = Array.from({ length: 18 }, (_, i) => preciseRef({ id: `p${i}`, name: `图${i}` }));
+    const imgs = new Map(refs.map(r => [r.id, 'AAAA']));
+    const s = nai({ model: 'nai-diffusion-5-full', preciseRefs: refs });
+    const params = buildNaiParameters(s, { prompt: '1girl', seed: 1 });
+    const res = applyPreciseRefs(params, s, imgs);
+    expect(res.applied).toHaveLength(16);
+    expect(res.skipped).toEqual([
+      { name: '图16', reason: 'over_limit' },
+      { name: '图17', reason: 'over_limit' },
+    ]);
+  });
+});
+
+describe('buildNaiRequestInit', () => {
+  it('无精准参考时维持纯 application/json 请求体', () => {
+    const req = buildNaiRequestInit({ model: 'nai-diffusion-5-full', parameters: {} }, [], 'sk-test');
+    expect(req.headers['Content-Type']).toBe('application/json');
+    expect(req.headers.Authorization).toBe('Bearer sk-test');
+    expect(typeof req.body).toBe('string');
+  });
+
+  it('有精准参考时打包为 multipart/form-data(request JSON + director_ref_N PNG + 重复图片去重)', async () => {
+    const body = {
+      model: 'nai-diffusion-5-full',
+      parameters: {
+        director_reference_images_cached: [
+          { cache_secret_key: 'k0', data: 'director_ref_0' },
+          { cache_secret_key: 'k1', data: 'director_ref_1' },
+          { cache_secret_key: 'k2', data: 'director_ref_2' },
+        ],
+      },
+    };
+    // 0 和 2 内容相同,应去重共用 director_ref_0
+    const req = buildNaiRequestInit(body, ['AAAA', 'BBBB', 'AAAA'], 'sk-test');
+    expect(req.headers['Content-Type']).toBeUndefined();
+    expect(req.headers.Authorization).toBe('Bearer sk-test');
+    expect(req.body).toBeInstanceOf(FormData);
+    const form = req.body as FormData;
+    expect(form.get('director_ref_0')).toBeInstanceOf(Blob);
+    expect(form.get('director_ref_1')).toBeInstanceOf(Blob);
+    expect(form.get('director_ref_2')).toBeNull();
+    const requestPart = form.get('request') as Blob;
+    expect(requestPart).toBeInstanceOf(Blob);
+    const parsed = JSON.parse(await requestPart.text());
+    expect(parsed.parameters.director_reference_images_cached.map((x: { data: string }) => x.data)).toEqual([
+      'director_ref_0',
+      'director_ref_1',
+      'director_ref_0',
+    ]);
   });
 });

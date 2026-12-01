@@ -276,4 +276,95 @@ describe('方案引用的解析', () => {
     expect(activeNaiEndpoint().id).toBe('nep_official');
     expect(effectiveNai()).toMatchObject({ model: 'nai-diffusion-5-full', vibes: [] });
   });
+
+  it('全局 preciseRefs、按角色卡隔离的 cardPreciseRefs 清洗与方案 usePreciseRefs 开关', async () => {
+    const { settings, effectiveNai } = await hydrateWithNai({
+      preciseRefs: [
+        {
+          id: 'g1',
+          name: '画风A',
+          dataPath: '/user/files/g1.json',
+          refType: 'style',
+          strength: 2.2,
+          fidelity: 0.7,
+          matchName: ' {{user}} ',
+        },
+        { id: 'g2', name: '服装B', dataPath: '/user/files/g2.json', refType: 'costume', strength: 99, enabled: false },
+      ],
+      cardPreciseRefs: {
+        'char:adele.png': {
+          cardName: '阿黛尔',
+          enabled: true,
+          ignoreGlobal: true,
+          refs: [
+            { id: 'c1', name: '阿黛尔立绘', dataPath: '/user/files/c1.json', refType: 'character', preferSameOutfit: false },
+          ],
+        },
+        // 空壳(无参考图且所有开关都是默认态)应被清洗掉
+        'char:empty.png': { cardName: '空卡', enabled: true, ignoreGlobal: false, useCardAvatar: false, refs: [] },
+        // 无手动参考图但开启了「使用角色卡封面图作为参考」的卡应保留
+        'char:avatar_only.png': {
+          cardName: '封面参考卡',
+          enabled: true,
+          ignoreGlobal: false,
+          useCardAvatar: true,
+          avatarRef: { refType: 'character&style', preferSameOutfit: true, strength: 1.6, fidelity: 0.8, matchName: ' {{char}} ' },
+          refs: [],
+        },
+        // 无参考图但显式禁用了全局参考的卡应保留
+        'char:no_global.png': { cardName: '不用全局卡', enabled: true, ignoreGlobal: true, refs: [] },
+      },
+      plans: [
+        { id: 'np_a', model: 'nai-diffusion-5-full', usePreciseRefs: false },
+        { id: 'np_b', model: 'nai-diffusion-5-full' },
+      ],
+      activePlanId: 'np_a',
+    });
+    expect(settings.nai.preciseRefs[0]).toMatchObject({
+      id: 'g1',
+      enabled: true,
+      refType: 'style',
+      strength: 2.2,
+      fidelity: 0.7,
+      matchName: '{{user}}',
+    });
+    expect(settings.nai.preciseRefs[1]).toMatchObject({
+      id: 'g2',
+      enabled: false,
+      refType: 'costume',
+      strength: 5,
+      fidelity: 1,
+    });
+    expect(Object.keys(settings.nai.cardPreciseRefs).sort()).toEqual([
+      'char:adele.png',
+      'char:avatar_only.png',
+      'char:no_global.png',
+    ]);
+    expect(settings.nai.cardPreciseRefs['char:adele.png']).toMatchObject({
+      cardName: '阿黛尔',
+      enabled: true,
+      ignoreGlobal: true,
+      useCardAvatar: false,
+    });
+    expect(settings.nai.cardPreciseRefs['char:avatar_only.png']).toMatchObject({
+      cardName: '封面参考卡',
+      useCardAvatar: true,
+      avatarRef: {
+        refType: 'character&style',
+        preferSameOutfit: true,
+        strength: 1.6,
+        fidelity: 0.8,
+        matchName: '{{char}}',
+      },
+    });
+    expect(settings.nai.cardPreciseRefs['char:adele.png'].refs[0]).toMatchObject({
+      id: 'c1',
+      enabled: true,
+      refType: 'character',
+      preferSameOutfit: false,
+    });
+    expect(settings.nai.plans[0].usePreciseRefs).toBe(false);
+    expect(settings.nai.plans[1].usePreciseRefs).toBe(true);
+    expect(effectiveNai().usePreciseRefs).toBe(false);
+  });
 });

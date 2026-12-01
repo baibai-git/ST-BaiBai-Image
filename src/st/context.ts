@@ -67,12 +67,20 @@ export interface STCharacter {
   [k: string]: unknown;
 }
 
+/** 群聊条目(只用到极少字段;id 是稳定唯一键) */
+export interface STGroup {
+  id: string;
+  name?: string;
+  [k: string]: unknown;
+}
+
 export interface STContext {
   chat: STMessage[];
   chatMetadata: Record<string, unknown>;
   name1: string;
   name2: string;
   characters?: STCharacter[];
+  groups?: STGroup[];
   /** 当前角色在 characters 中的索引(字符串/数字);群聊时为空 */
   characterId?: string | number;
   /** 当前群组 id;非群聊为空 */
