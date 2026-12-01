@@ -7,6 +7,16 @@ import {
   type PositionedCharOp,
 } from '@/autoTag/charAnchors';
 import { prepareTargetText } from '@/autoTag/clean';
+import {
+  assignFocusImages,
+  buildFocusTaskNote,
+  buildWholeTaskNote,
+  focusStripTags,
+  groupFocusSegments,
+  injectFocusedTags,
+  type FocusInjection,
+  type FocusSelection,
+} from '@/autoTag/focusPlan';
 import { resolveTagGenSelection } from '@/autoTag/presetMode';
 import { beginGeneration, clearGeneration, consumeGeneration } from '@/autoTag/generationGate';
 import { autoTagProfile, buildAutoTagMessages, buildPresetWorldInfoScanPrompts } from '@/autoTag/prompt';
@@ -34,7 +44,14 @@ import {
   consumeAutoGenerate,
   markForAutoGenerate,
 } from '@/floor/autoGenerate';
-import { applyMessageText, type ApplyMessageResult } from '@/st/messageEdit';
+import { remapCollapsedSeqs } from '@/floor/collapseState';
+import { hasActiveGenInSwipe } from '@/floor/genState';
+import { BBI_IMAGE_EXTRA_KEY, readStore, remapSlotSeqs } from '@/floor/storage';
+import {
+  applyMessageText,
+  type ApplyMessageResult,
+  type MessageExtraUpdate,
+} from '@/st/messageEdit';
 import { getContext, isAiStoryMessage, type STMessage } from '@/st/context';
 import {
   hasImageTagTrace,
@@ -117,6 +134,17 @@ interface RunOptions {
    * 且忽略本次 AI 的 changes(首次全量分析已为整楼建过档)。
    */
   slot?: { seq: number };
+  /**
+   * 选段生成(楼层按钮的选段弹窗):只为用户选中的段落写 tag,相邻段落一组画一张。
+   * **保留本楼旧 tag**,新 tag 增量插入,旧图随序号平移(见 autoTag/focusPlan.ts 文件头)。
+   * 角色 changes 照常按整篇正文落档。
+   */
+  focus?: FocusSelection;
+  /**
+   * 整楼生成时用户写的画面要求(选段弹窗没选段落、但填了要求)。只在整楼模式生效:
+   * 单槽重写与选段各有自己的任务备注。数量与位置规则不变,仍由 AI 自选画面。
+   */
+  note?: string;
 }
 
 /** 放弃写入的用户可读原因。文本变化已不在其中——那是正常情况,会 rebase 后照常写入。 */
@@ -202,6 +230,8 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     manual: Boolean(opts.manual),
     replace: Boolean(opts.replace),
     slotSeq: opts.slot?.seq ?? null,
+    focusLines: opts.focus?.lines.length ?? null,
+    note: Boolean(opts.note?.trim()),
     chatId: context?.getCurrentChatId?.() ?? '',
     extensionEnabled: settings.enabled,
     autoTagEnabled: settings.autoTag.enabled,
@@ -264,10 +294,16 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     abort(floor, 'slot-comic', true, '漫画只支持整楼重新生成，不能单独重写某一页');
     return;
   }
+  const focus = opts.focus;
+  // 选段的行号是对着弹窗打开那一刻的正文算的;正文变过就不可信了,让用户重选,不猜
+  if (focus?.snapshot !== undefined && focus.snapshot !== rawSource) {
+    abort(floor, 'focus-stale', true, '选段之后本楼正文有变动，请重新打开选段窗口再选');
+    return;
+  }
   // 探测口径与按钮层同源(imageTagRegex.hasImageTagTrace):两侧漂移过一次——
   // 按钮只认开标签、这里认开也认闭,只剩 `</bbi_image>` 的楼就卡成「点了没反应」。
-  // 单槽重写以「本楼已有 tag」为前提,不受此闸门拦截。
-  if (hasImageTagTrace(rawSource) && !opts.replace && !slot) {
+  // 单槽重写以「本楼已有 tag」为前提,选段保留旧 tag 增量插入,都不受此闸门拦截。
+  if (hasImageTagTrace(rawSource) && !opts.replace && !slot && !focus) {
     abort(
       floor,
       'already-has-image-tag',
@@ -279,12 +315,16 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
   }
   // replace / slot:分析都基于剔除旧 tag 后的正文。写回时 replace 让旧 tag 随之消失,
   // slot 按 seq 原位替换——别的 tag 在写回基底里原样保留。
+  // focus 不剔除:旧 tag 在段落口径里整块遮掉(focusStripTags),sourceLine 仍是原文物理行。
   const source = opts.replace || slot ? stripImageTags(rawSource) : rawSource;
   if (!source.trim()) {
     abort(floor, 'empty-source', opts.manual, '本楼正文是空的（或只剩生图 tag），没有可分析的内容');
     return;
   }
-  const preparedTarget = prepareTargetText(source, settings.excludes.customStripTags);
+  const targetStripTags = focus
+    ? focusStripTags(settings.excludes.customStripTags)
+    : settings.excludes.customStripTags;
+  const preparedTarget = prepareTargetText(source, targetStripTags);
   if (!preparedTarget.segments.length) {
     abort(
       floor,
@@ -292,6 +332,18 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       opts.manual,
       '本楼正文清洗后没剩下叙事内容（可能被「剔除标签」名单或思维链/注释规则全删了），没有可分析的段落',
       { sourceLength: source.length },
+    );
+    return;
+  }
+  const focusGroups = focus
+    ? groupFocusSegments(preparedTarget.segments, focus.lines, focus.notes)
+    : null;
+  if (focus && !focusGroups?.length) {
+    abort(
+      floor,
+      'focus-invalid',
+      true,
+      focusGroups ? '没有选中任何段落' : '选中的段落在本楼正文里已找不到，请重新打开选段窗口再选',
     );
     return;
   }
@@ -323,6 +375,18 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
   running.get(runKey)?.abort();
   const controller = new AbortController();
   running.set(runKey, controller);
+  // 选段写回的注入结果(新槽位 seq + 旧槽位平移表)与放弃原因。对象壳同 parsed:
+  // buildNext 闭包里赋值,直接 let 会被 TS 收窄成 null。
+  const focusState: { injection: FocusInjection | null; failure: string } = {
+    injection: null,
+    failure: '',
+  };
+  // 选段撤标记只撤自己挂的那几枚(新槽位),同楼旧槽位的待消费标记不动
+  const releaseFocusMarks = () => {
+    for (const seq of focusState.injection?.newSeqs ?? []) {
+      consumeAutoGenerate(chatId, floor, message.swipe_id ?? 0, seq);
+    }
+  };
 
   try {
     const memory = readBookMemory(floor, context.chat[floor]?.mes ?? '', context.name1);
@@ -335,10 +399,12 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const anchors = resolveCharAnchors(entriesBefore, lockedNames);
     // 单槽重写:协议强制「恰好 1 张」,并把该槽位当前提示词与其余槽位摘要带给模型
     // (锚住同一个画面、别抢别人的画面)。min/max 要同时覆盖 build 的规则文案与下面的
-    // parse 校验,只改一处会自相矛盾。
+    // parse 校验,只改一处会自相矛盾。选段同理:恰好每组一张。
     const promptOptions = slot
       ? { ...settings.autoTag, minImages: 1, maxImages: 1 }
-      : settings.autoTag;
+      : focusGroups
+        ? { ...settings.autoTag, minImages: focusGroups.length, maxImages: focusGroups.length }
+        : settings.autoTag;
     // 协议形态开跑时快照一次:写协议、验收与收尾同一份,用户中途拨开关也不会前后不一
     const profile = autoTagProfile();
     // 开跑时快照生成方式与指定预设;已删除的指定预设自动回退独立模式,不让生成卡死。
@@ -356,9 +422,14 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       memory,
       preparedTarget,
       anchors.text,
-      slot ? buildSlotTaskNote(rawSource, slot.seq) : '',
+      slot
+        ? buildSlotTaskNote(rawSource, slot.seq)
+        : focusGroups
+          ? buildFocusTaskNote(focusGroups, profile.comic)
+          : buildWholeTaskNote(opts.note ?? '', profile.comic),
       profile,
       tagGenMode,
+      focusGroups?.length ?? 0,
     );
     const wiScanPrompts = usePreset
       ? buildPresetWorldInfoScanPrompts(context, floor, promptOptions.contextMessages)
@@ -381,15 +452,19 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         // (直接 let 会被 TS 收窄成 null:闭包内的赋值控制流分析看不见。)
         const parsed: { plan: ImagePlan | null } = { plan: null };
         const validate = (raw: string) => {
-          // 漫画不受张数上下限约束(页数由 AI 按内容定),只要求至少一页
+          // 漫画不受张数上下限约束(页数由 AI 按内容定),只要求至少一页。
+          // 选段的张数交给 assignFocusImages 按组核对,解析时先不卡(多出的那张可能正是某组要的)
           const candidate = profile.comic
             ? parseComicPlan(raw, preparedTarget.segments)
             : parseImagePlan(
                 raw,
                 preparedTarget.segments,
-                promptOptions.minImages,
-                promptOptions.maxImages,
+                focusGroups ? 0 : promptOptions.minImages,
+                focusGroups ? Number.MAX_SAFE_INTEGER : promptOptions.maxImages,
               );
+          if (focusGroups) {
+            candidate.images = assignFocusImages(candidate.images, focusGroups, profile.comic);
+          }
           // 单槽重写忽略本次 changes,不校验建档 nl —— 校验它会为一份会被丢弃的
           // changes 白白消耗重试次数。NAI 关了自然语言时协议不要 nl,也就不验。
           if (
@@ -405,6 +480,8 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         // 有重试时给 source 带上第几次,历史里两条记录一眼看出是重试关系
         const source = slot
           ? `重写提示词(第 ${floor} 楼 · 第 ${slot.seq + 1} 张${retries > 0 ? ` · 第 ${attempt + 1} 次` : ''})`
+          : focusGroups
+            ? `选段 tag(第 ${floor} 楼 · ${focusGroups.length} 组${retries > 0 ? ` · 第 ${attempt + 1} 次` : ''})`
           : retries > 0
             ? `自动 tag(第 ${floor} 楼 · 第 ${attempt + 1} 次)`
             : `自动 tag(第 ${floor} 楼)`;
@@ -555,8 +632,10 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     // (见 floor/autoGenerate.ts);写回失败则撤销标记。
     // 单槽重写是用户在卡片上的显式意图(同提示词编辑弹窗的「应用并重新生成」),
     // 不受 autoTag.autoGenerate 开关约束,一律 force 出图。
+    // 选段的新槽位 seq 要等 buildNext 按落盘那一刻的正文算出来,标记在那里挂(见下)。
     const markSwipeId = message.swipe_id ?? 0;
-    const marked = plan.images.length > 0 && (settings.autoTag.autoGenerate || !!slot);
+    const marked =
+      plan.images.length > 0 && (settings.autoTag.autoGenerate || !!slot) && !focusGroups;
     if (marked) {
       if (slot) {
         markForAutoGenerate(chatId, floor, markSwipeId, slot.seq, 'force');
@@ -569,6 +648,12 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     // 正文在 buildNext 里基于「落盘那一刻的真实正文」现算:分析期间别的插件对正文的修改
     // (翻译/润色/追加状态栏/改写句子)全部保留,tag 按叙事行重新定位后照常注入。
     let rebaseNote = '';
+    // 选段写回的注入结果(新槽位 seq + 旧槽位平移表)与放弃原因见 focusState(在 try 外声明,
+    // catch 里也要靠它撤标记)。
+    const charDelta: MessageExtraUpdate = {
+      key: BBI_CHAR_EXTRA_KEY,
+      value: makeCharTagFloorDelta(floorOps, swipeId ?? 0),
+    };
     const result = await applyMessageText(
       floor,
       currentText => {
@@ -578,6 +663,33 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         if (slot) {
           if (parseImageTags(currentText)[slot.seq] !== slotRawTag) return null;
           return replaceImageTagAt(currentText, slot.seq, serializeImageTag(plan.images[0]));
+        }
+        // 选段:保留旧 tag,在当前正文上增量插入。分析期间正文被改过照样按叙事行重定位
+        // (旧 tag 同样遮掉,口径与开跑时一致)。
+        if (focusGroups) {
+          const rebased = rebaseImagePositions(
+            currentText,
+            preparedTarget.segments,
+            plan.images,
+            targetStripTags,
+          );
+          if (!rebased) return null;
+          const injected = injectFocusedTags(currentText, rebased.images);
+          if (!injected) return null;
+          // 要平移旧槽位时,在途出图认的还是旧 seq,出完会记到别的 tag 头上:让它们先跑完
+          const shifted = injected.seqMap.some((next, seq) => next !== seq);
+          if (shifted && hasActiveGenInSwipe(chatId, floor, markSwipeId)) {
+            focusState.failure =
+              '本楼有图片正在生成，插入新 tag 会打乱它们的序号；等这些图出完再选段生成';
+            return null;
+          }
+          rebaseNote = describeRebase(rebased.report);
+          focusState.injection = injected;
+          // buildNext 同步执行,落盘与触发重水合都在它之后,标记挂在这里来得及
+          if (settings.autoTag.autoGenerate) {
+            for (const seq of injected.newSeqs) markForAutoGenerate(chatId, floor, markSwipeId, seq);
+          }
+          return injected.text;
         }
         // replace 路径同样以当前正文为基底剔除旧 tag,不能用旧快照
         const base = opts.replace ? stripImageTags(currentText) : currentText;
@@ -598,21 +710,40 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       swipeId,
       message,
       // 单槽不写法:本楼角色增量与其它槽位图片都不归它管,不传 extraUpdate 即保持原样。
+      // 选段在角色增量之外,还要把旧图的 slotSeq 跟着平移——与正文同一次写回,不留半态。
       slot
         ? undefined
-        : {
-            key: BBI_CHAR_EXTRA_KEY,
-            value: makeCharTagFloorDelta(floorOps, swipeId ?? 0),
-          },
+        : focusGroups
+          ? currentMessage => {
+              const updates = [charDelta];
+              const store = readStore(currentMessage);
+              const injection = focusState.injection;
+              if (store && injection) {
+                const next = remapSlotSeqs(store, markSwipeId, injection.seqMap, injection.newSeqs.length);
+                if (next !== store) updates.push({ key: BBI_IMAGE_EXTRA_KEY, value: next });
+              }
+              return updates;
+            }
+          : charDelta,
     );
     if (result === 'saved') {
       if (slot) {
         toastr.success(`已重写第 ${slot.seq + 1} 张的提示词，正在按新提示词出图`, '柏宝绘');
         return;
       }
+      const injection = focusState.injection;
+      if (injection) {
+        // key 口径同 floor/registry.ts(chatId|messageId|swipeId|seq)
+        remapCollapsedSeqs(`${chatId}|${floor}|${markSwipeId}|`, injection.seqMap, injection.newSeqs.length);
+      }
       recomputeCharTags();
       if (rebaseNote) console.info(`[柏宝绘] 第 ${floor} 楼 tag 位置重定位:${rebaseNote}`);
-      if (plan.images.length) {
+      if (focusGroups) {
+        toastr.success(
+          `已为第 ${floor} 楼选中的 ${focusGroups.length} 组段落插入 ${plan.images.length} ${profile.comic ? '页漫画分镜' : '个生图 tag'}`,
+          '柏宝绘',
+        );
+      } else if (plan.images.length) {
         toastr.success(
           profile.comic
             ? `已在第 ${floor} 楼插入 ${plan.images.length} 页漫画分镜`
@@ -631,10 +762,16 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       if (slot) consumeAutoGenerate(chatId, floor, markSwipeId, slot.seq);
       else clearAutoGenerateForFloor(chatId, floor);
     }
+    releaseFocusMarks();
     console.info(`[柏宝绘] 第 ${floor} 楼放弃写入生图 tag：${result}`);
     // 单槽重写的放弃原因与全量不同:正文其它部分改没改不重要,关键是这一条 tag 被改过
     if (slot && result === 'build-failed') {
       toastr.warning('这张图的提示词在生成期间已被改动，本次没有覆盖它', '柏宝绘');
+    } else if (focusGroups && result === 'build-failed') {
+      toastr.warning(
+        focusState.failure || '本楼正文在生成期间被大幅改写，选中的段落已对不上，本次没有写入',
+        '柏宝绘',
+      );
     } else {
       toastr.warning(ABANDON_REASON[result] ?? '本次没有写入生图 tag', '柏宝绘');
     }
@@ -642,8 +779,9 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     // 请求失败或被切换聊天取消时允许同一正文在后续重新渲染后重试。
     processed.delete(identity);
     // 异常发生在挂标记之后时(如保存失败回滚),撤销本楼标记,不留残留。
-    // 单槽只撤自己那一枚:clearAutoGenerateForFloor 会连累同楼其它槽位的待消费标记。
+    // 单槽/选段只撤自己挂的:clearAutoGenerateForFloor 会连累同楼其它槽位的待消费标记。
     if (slot) consumeAutoGenerate(chatId, floor, swipeId ?? 0, slot.seq);
+    else if (focus) releaseFocusMarks();
     else clearAutoGenerateForFloor(chatId, floor);
     if (controller.signal.aborted) return;
     const message = error instanceof Error ? error.message : String(error);
@@ -679,8 +817,20 @@ function scheduleForGeneratedFloor(floor: number, chatId: string): void {
  * 楼层按钮的手动入口。replace=true 用于「已有 tag 重新生成」:
  * 剔除旧 tag → 分析 → 写回新 tag(旧 tag 随写回消失,旧图留在卡片历史)。
  */
-export async function requestFloorTags(floor: number, opts: { replace?: boolean } = {}): Promise<void> {
-  await runForFloor(floor, { manual: true, replace: opts.replace });
+export async function requestFloorTags(
+  floor: number,
+  opts: { replace?: boolean; note?: string } = {},
+): Promise<void> {
+  await runForFloor(floor, { manual: true, replace: opts.replace, note: opts.note });
+}
+
+/**
+ * 选段生成的手动入口(楼层按钮 → 选段弹窗):只为选中的段落写 tag,相邻段落合成一张,
+ * 不相邻的各画一张;本楼旧 tag 与旧图全部保留。lines 是 focusPlan.prepareFocusTarget
+ * 口径的 sourceLine(原文物理行号)。
+ */
+export async function requestFocusedFloorTags(floor: number, selection: FocusSelection): Promise<void> {
+  await runForFloor(floor, { manual: true, focus: selection });
 }
 
 /**

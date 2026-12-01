@@ -1353,4 +1353,42 @@ describe('NAI「生成自然语言」开关与渠道画幅锁', () => {
       { role: 'assistant', content: '目标正文' },
     ]);
   });
+
+  it('选段生成:张数恰好等于组数、position 照抄,不得返回空数组', async () => {
+    const all = (
+      await buildAutoTagMessages(context(), 1, options(), null, undefined, null, '【用户指定画面】', undefined, 'independent', 2)
+    )
+      .map(m => m.content)
+      .join('\n');
+    expect(all).toContain('images 必须恰好 2 张');
+    expect(all).toContain('原样照抄【用户指定画面】');
+    expect(all).toContain('【用户指定画面】');
+    // 整楼口径的区间与「可以返回空数组」一条都不能漏进来:用户点名要画,模型不能交白卷
+    expect(all).not.toContain('images 数量必须在');
+    expect(all).not.toContain('可以返回空数组');
+  });
+
+  it('选段生成 + 漫画:页数恰好等于组数,每页只改编本组', async () => {
+    const state = snapshot();
+    const savedKind = state.preset.kind;
+    const savedSet = state.preset.promptSetId;
+    try {
+      settings.defaultBackend = 'comfyui';
+      state.preset.kind = 'comic';
+      state.preset.promptSetId = 'builtin_comic';
+      const all = (
+        await buildAutoTagMessages(context(), 1, options(), null, undefined, null, '', undefined, 'independent', 3)
+      )
+        .map(m => m.content)
+        .join('\n');
+      expect(all).toContain('pages 必须恰好 3 页');
+      expect(all).toContain('每页只改编本组段落');
+      expect(all).toContain('每页的 position 必须原样照抄');
+      expect(all).not.toContain('一楼正文通常 1～2 页就够');
+    } finally {
+      state.preset.kind = savedKind;
+      state.preset.promptSetId = savedSet;
+      state.restore();
+    }
+  });
 });

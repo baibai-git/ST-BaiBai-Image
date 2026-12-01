@@ -8,6 +8,7 @@ import {
   clearGen,
   failGen,
   getGenRecord,
+  hasActiveGenInSwipe,
   isCurrentGen,
   pruneGenSlots,
   reconcileGen,
@@ -94,6 +95,18 @@ describe('genState', () => {
    * 典型触发——A 被 abort 后以非 AbortError 失败(HTTP 500/429 与 abort 撞车),
    * 其 catch 若无票据校验就会把正在跑的 B 标成 error。
    */
+  it('hasActiveGenInSwipe 只认本楼本 swipe 的排队/生成中任务', () => {
+    expect(hasActiveGenInSwipe('chat1', 3, 0)).toBe(false);
+    const queued = beginGen(slotKey('chat1', 3, 0, 2), 'h', 'queued');
+    expect(hasActiveGenInSwipe('chat1', 3, 0)).toBe(true);
+    expect(hasActiveGenInSwipe('chat1', 3, 1)).toBe(false);
+    expect(hasActiveGenInSwipe('chat1', 30, 0)).toBe(false);
+    expect(hasActiveGenInSwipe('chat2', 3, 0)).toBe(false);
+    // 失败记录留着显示错误,但不再算在途
+    failGen(slotKey('chat1', 3, 0, 2), queued.token, 'boom');
+    expect(hasActiveGenInSwipe('chat1', 3, 0)).toBe(false);
+  });
+
   describe('票据隔离(旧任务不得污染新任务)', () => {
     it('旧任务 failGen 不影响新任务', () => {
       const a = beginGen(KEY, 'h');

@@ -1,18 +1,17 @@
-import { requestFloorTags } from '@/autoTag/runner';
-import { confirmDialog } from '@/components/confirm';
+import { requestFloorTags, requestFocusedFloorTags } from '@/autoTag/runner';
 import { ensureChatObserver, onChatMutation } from '@/floor/chatObserver';
+import { openSegmentPicker } from '@/floor/segmentPicker';
 import { isCurrentChatExcluded, settings } from '@/state/settings';
 import { getContext, isAiStoryMessage } from '@/st/context';
-import { hasImageTagTrace } from '@/st/imageTagRegex';
 
 /**
  * 楼层「生成生图 tag」按钮注入。
  *
  * 每个剧情楼的 .extraMesButtons(ST 扩展按钮区,"⋯" 展开)追加一个调色板按钮
- * (与扩展菜单入口同款图标):
- * - 无 tag 的楼:直接分析并写入 tag;
- * - 已有 tag 的楼:先弹插件自绘确认窗,确认后剔除旧 tag、重新分析写入
- *   (旧图片保留在卡片历史里,新 tag 的卡片按 stale 机制展示旧图)。
+ * (与扩展菜单入口同款图标),点开选段弹窗(floor/segmentPicker.ts):
+ * - 选了段落:只为选中段落写 tag(相邻段落一张),本楼旧 tag 与图片保留;
+ * - 不选段落:整楼 AI 自选。无 tag 的楼直接分析写入;已有 tag 的楼剔除旧 tag 重新写入
+ *   (旧图片保留在卡片历史里,新 tag 的卡片按 stale 机制展示旧图),原先的确认文案并进了弹窗。
  *
  * 给谁不给谁**只由 st/context.ts 的 isAiStoryMessage 说话**,与自动流程、与 runner
  * 的兜底闸门是同一个谓词:AI 楼给、用户楼与 ST 真系统楼不给,而被 /hide 隐藏的普通楼
@@ -54,19 +53,13 @@ async function onActivate(button: HTMLElement): Promise<void> {
     return;
   }
 
-  const hasTags = hasImageTagTrace(message.mes ?? '');
-  if (hasTags) {
-    const ok = await confirmDialog({
-      title: '重新生成 tag',
-      text: '本楼已有生图 tag。重新生成会先删除原 tag 再写入新的；已生成的图片保留在卡片历史里，不会丢失。',
-      confirmText: '重新生成',
-    });
-    if (!ok) return;
-  }
+  const choice = await openSegmentPicker(floor);
+  if (!choice) return;
 
   setRunning(button, true);
   try {
-    await requestFloorTags(floor, { replace: hasTags });
+    if (choice.kind === 'focus') await requestFocusedFloorTags(floor, choice.selection);
+    else await requestFloorTags(floor, { replace: choice.replace, note: choice.note });
   } finally {
     // 运行期间 ST 可能已重渲染移除本按钮;对脱离 DOM 的元素改 class 是安全无操作
     setRunning(button, false);
@@ -77,7 +70,7 @@ function createButton(): HTMLDivElement {
   const button = document.createElement('div');
   // mes_button 与 .extraMesButtons 里的 ST 原生扩展按钮同类(menu_button 是通用菜单按钮,样式不同)
   button.className = `mes_button fa-solid ${ICON_CLASS} ${BUTTON_CLASS}`;
-  button.title = '生成生图 tag（已有 tag 时重新生成）';
+  button.title = '生成生图 tag（可选段落；不选则整楼由 AI 自选）';
   button.setAttribute('role', 'button');
   button.setAttribute('tabindex', '0');
 

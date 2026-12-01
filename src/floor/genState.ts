@@ -189,6 +189,21 @@ export function pruneGenSlots(
   }
 }
 
+/**
+ * 某楼某 swipe 是否有在途(queued/generating)的出图任务。
+ *
+ * 选段生成会在旧 tag 之间插入新 tag、让后面的槽位整体换号;在途任务认的还是旧 seq,
+ * 出完图会把结果记到错的槽位上,故有在途任务时选段插入要让路。
+ */
+export function hasActiveGenInSwipe(chatId: string, messageId: number, swipeId: number): boolean {
+  const prefix = `${chatId}|${messageId}|${swipeId}|`;
+  for (const [key, record] of records) {
+    if (!key.startsWith(prefix)) continue;
+    if (record.phase === 'queued' || record.phase === 'generating') return true;
+  }
+  return false;
+}
+
 /** 当前在途(queued/generating)任务数,按后端并发闸门统计用。 */
 export function activeGenCount(): number {
   let count = 0;

@@ -186,6 +186,38 @@ export function latestStaleEntry(
   return latest;
 }
 
+/**
+ * 楼层中间插入新 tag 后,把该 swipe 下全部历史的 slotSeq 平移到新序号(选段生成用)。
+ *
+ * 图片按 (hash, slotSeq) 认领卡片,插入让后面的 tag 序号整体后移;不跟着移,
+ * 旧图就从自己的卡片上消失,新 tag 反倒顶着邻居的旧图显示成 stale。
+ * seqMap[旧 seq] = 新 seq;超出 seqMap 的(早已没有对应 tag 的孤儿记录)整体后移 added,
+ * 保持「越界」身份,不与任何现存槽位撞号。
+ * 不可变式:没有任何记录需要改时原样返回同一个 store(调用方据此省掉一次写入)。
+ */
+export function remapSlotSeqs(
+  store: BbiImageStore,
+  swipeId: number,
+  seqMap: number[],
+  added: number,
+): BbiImageStore {
+  const swipeKey = String(swipeId);
+  const bucket = store[swipeKey];
+  if (!bucket) return store;
+  let changed = false;
+  const nextBucket: Record<string, BbiImageEntry[]> = {};
+  for (const [hash, list] of Object.entries(bucket)) {
+    nextBucket[hash] = list.map(entry => {
+      const seq = entrySeq(entry);
+      const next = seq < seqMap.length ? seqMap[seq] : seq + added;
+      if (next === seq) return entry;
+      changed = true;
+      return { ...entry, slotSeq: next };
+    });
+  }
+  return changed ? { ...store, [swipeKey]: nextBucket } : store;
+}
+
 /** 不可变式追加一条历史（返回新 store，原 store 不动）。 */
 export function appendEntry(
   store: BbiImageStore,
