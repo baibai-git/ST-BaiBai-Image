@@ -12,6 +12,11 @@ import {
   type SizePair,
 } from '@/backends/size';
 import {
+  clampPreciseRefFidelity,
+  clampPreciseRefStrength,
+  normalizePreciseRefType,
+} from '@/backends/preciseRefStore';
+import {
   clampVibeStrength,
   saveVibeFiles,
   vibeFingerprint,
@@ -234,6 +239,100 @@ export interface NaiVibe {
   group: string;
 }
 
+/** 精准参考(Precise Reference)的参考类型:与官方四种下拉选项对应(V4.5 不支持 costume)。 */
+export type NaiPreciseRefType = 'character&style' | 'character' | 'style' | 'costume';
+
+/** 精准参考正文:存 ST user/files,失败回退 IndexedDB;不进 extension_settings。 */
+export interface NaiPreciseRefData {
+  /** 原始参考图 base64(不含 data: 前缀);发请求时按目标模型做 V4.5 letterbox 或 V5 97 桶裁切。 */
+  image: string;
+  /** 缩略图 dataURL(用于本地回退兜底)。 */
+  thumbnail: string;
+}
+
+/**
+ * 精准参考设置索引:只含轻量元数据和正文路径(与 NaiVibe 同构)。
+ *
+ * 与 Vibe 的区别:
+ * - 不需要 /ai/encode-vibe 预编码,直接存原图,发请求时按当前模型实时预处理;
+ * - 强度上限随模型不同(V5 0–5,V4.5 0–1),这里按 V5 上限(0–5)存,发给 V4.5 时夹到 1;
+ * - 「保持相同服装(preferSameOutfit)」仅 V5 的 character / character&style 生效;
+ * - 「忠实度(fidelity)」仅 V4.5 生效,V5 无此概念(固定发送 secondary_strength = 0)。
+ */
+export interface NaiPreciseRef {
+  id: string;
+  /** 显示名(默认取文件名或「参考-N」)。 */
+  name: string;
+  /** ST user/files 正文路径,或 `idb:` 开头的本机回退引用。 */
+  dataPath: string;
+  /** ST user/files 下的小缩略图路径;本机回退时为空。 */
+  thumbnailPath: string;
+  /** 单张启用开关(默认 true);关掉后保留在列表里备用,不参与出图。 */
+  enabled: boolean;
+  /** 参考类型:角色+画风 / 角色 / 画风 / 服装(V5 专用)。 */
+  refType: NaiPreciseRefType;
+  /** V5「优先相同服装」开关(对 character / character&style 生效,默认 true)。 */
+  preferSameOutfit: boolean;
+  /** 参考强度:V5 0–5(默认 1),V4.5 发请求时夹到 0–1。 */
+  strength: number;
+  /** V4.5 忠实度(0–1,默认 1);V5 发请求时忽略(恒发 0)。 */
+  fidelity: number;
+  /**
+   * 可选出场触发角色名(空串 = 常驻生效,只要在本作用域出图就带)。
+   * 填了名字(支持 `{{user}}` 宏)时,仅当本次画面的 characters[] 含该角色名时才挂载——
+   * 适合多角色卡/世界观卡或全局自设,避免画空镜/画别人时误串脸且白扣 5 Anlas。
+   */
+  matchName: string;
+  /** 所属分组名(空串 = 未分组)。 */
+  group: string;
+}
+
+/**
+ * 角色卡封面直连参考参数(当「使用角色卡封面图作为参考」开启时生效)。
+ * 出图直接从 ST `/characters/<avatar>` 读取最新封面,不复制文件,仅保存轻量参数。
+ */
+export interface NaiCardAvatarRefOptions {
+  refType: NaiPreciseRefType;
+  preferSameOutfit: boolean;
+  strength: number;
+  fidelity: number;
+  /** 可选触发角色名(默认留空 = 常驻,也可填 {{char}} 仅该角色出场时带)。 */
+  matchName: string;
+}
+
+export function defaultCardAvatarRefOptions(): NaiCardAvatarRefOptions {
+  return {
+    refType: 'character',
+    preferSameOutfit: false,
+    strength: 1,
+    fidelity: 1,
+    matchName: '',
+  };
+}
+
+/**
+ * 单张 ST 角色卡(或群聊)的独立精准参考配置。
+ * 以 `char:<avatar>` / `group:<groupId>` 为键存进 `settings.nai.cardPreciseRefs`:
+ * 同一张角色卡的所有聊天共享这一份设置,切换角色卡自动隔离互不串场。
+ */
+export interface NaiCardPreciseRefSet {
+  /** 最近一次看到的角色卡/群聊展示名(方便在「已配置的角色卡」清理列表里认出已删的老卡)。 */
+  cardName: string;
+  /** 本角色卡的精准参考总开关(默认 true);关掉可一键暂停省 Anlas。 */
+  enabled: boolean;
+  /** 勾选后本角色卡不套用全局精准参考(默认 false)。 */
+  ignoreGlobal: boolean;
+  /**
+   * 使用当前角色卡封面图作为精准参考(每张角色卡独立开关,默认 false)。
+   * 开启后出图直接读取 ST `/characters/<avatar>` 作为参考图,无需上传副本。
+   */
+  useCardAvatar: boolean;
+  /** 角色卡封面参考的参数(类型 / 优先同服装 / 强度 / 忠实度 / 触发角色)。 */
+  avatarRef: NaiCardAvatarRefOptions;
+  /** 属于本角色卡的手动上传参考图列表。 */
+  refs: NaiPreciseRef[];
+}
+
 /**
  * 一条具名画师串。多个出图方案可共用一条(方案的 artistId 引用它),改一处全部生效。
  *
@@ -349,6 +448,12 @@ export interface NaiPlan extends SizePair {
    */
   vibeIds: string[];
   /**
+   * 本方案是否启用精准参考(默认 true)。
+   * 具体的参考图按 ST 角色卡独立存放在 `cardPreciseRefs`(及全局 `preciseRefs`)中,
+   * 方案只管总开关:方便用户建一套「省点数草稿方案」一键关掉全部精准参考。
+   */
+  usePreciseRefs: boolean;
+  /**
    * 生成自然语言(仅 4.5/V5 有意义,默认开):开 = 自动 tag 为 Base 与每个角色
    * 写英文 nl;关 = 只写 tag。与 ComfyUI 方案的同名开关同一口径——**只管 AI 写不写,
    * 不管发不发**:tag 里已有的 nl 照常发送(想对比就清掉 nl 或「AI 重写提示词」)。
@@ -383,6 +488,10 @@ export interface NaiSettings {
   artistPresets: NaiArtistPreset[];
   /** Vibe 库索引；正文存在 ST user/files，设置中不存大 Base64。 */
   vibes: NaiVibe[];
+  /** 全局精准参考(跨所有角色卡通用,如通用画风/玩家自设);正文存在 ST user/files。 */
+  preciseRefs: NaiPreciseRef[];
+  /** 按 ST 角色卡(或群聊)隔离的精准参考配置,键为 `char:<avatar>` / `group:<groupId>`。 */
+  cardPreciseRefs: Record<string, NaiCardPreciseRefSet>;
   /** 出图方案库。**不变式:恒非空**(至少一条,见 normalizeNai 收尾兜底)。 */
   plans: NaiPlan[];
   /** 当前方案 id;悬空时由 normalize 回落到第一条。 */
@@ -418,6 +527,10 @@ export interface NaiRunConfig extends SizePair {
   normalizeRefStrength: boolean;
   /** 本方案叠加的 vibe;模型不支持 vibe 时由后端整批跳过(不在这里滤,好让它提示用户)。 */
   vibes: NaiVibe[];
+  /** 本次请求实际要发送的精准参考(已按当前角色卡 + 全局 + 出场条件解算完成)。 */
+  preciseRefs?: NaiPreciseRef[];
+  /** 本方案是否启用精准参考(总开关,默认 true)。 */
+  usePreciseRefs?: boolean;
 }
 
 /** 界面偏好里要跨设备同步的部分;activePage 等纯本机临时态不在此。 */
@@ -1461,6 +1574,7 @@ export function newNaiPlan(name = DEFAULT_NAI_PLAN_NAME): NaiPlan {
     varietyBoost: true,
     normalizeRefStrength: true,
     vibeIds: [],
+    usePreciseRefs: true,
     naturalLanguage: true,
     orientationLock: 'auto',
     portraitSize: DEFAULT_PORTRAIT_SIZE,
@@ -1479,6 +1593,8 @@ function naiDefaults(): NaiSettings {
     // (BUILTIN_NAI_ARTISTS),不进 settings。
     artistPresets: [],
     vibes: [],
+    preciseRefs: [],
+    cardPreciseRefs: {},
     plans: [plan],
     activePlanId: plan.id,
   };
@@ -1726,9 +1842,35 @@ export function effectiveNai(plan: NaiPlan = activeNaiPlan()): NaiRunConfig {
     varietyBoost: plan.varietyBoost,
     normalizeRefStrength: plan.normalizeRefStrength,
     vibes: settings.nai.vibes.filter(v => picked.has(v.id)),
+    preciseRefs: [],
+    usePreciseRefs: plan.usePreciseRefs,
     portraitSize: plan.portraitSize,
     landscapeSize: plan.landscapeSize,
   };
+}
+
+/** 取某 ST 角色卡(或群聊)的精准参考配置;不存在时按需创建空壳(仅写入时调用)。 */
+export function ensureCardPreciseRefSet(cardKey: string, cardName = ''): NaiCardPreciseRefSet {
+  let set = settings.nai.cardPreciseRefs[cardKey];
+  if (!set) {
+    set = {
+      cardName,
+      enabled: true,
+      ignoreGlobal: false,
+      useCardAvatar: false,
+      avatarRef: defaultCardAvatarRefOptions(),
+      refs: [],
+    };
+    settings.nai.cardPreciseRefs[cardKey] = set;
+  } else if (cardName && set.cardName !== cardName) {
+    set.cardName = cardName;
+  }
+  return set;
+}
+
+/** 某张卡的精准参考配置是否处于完全默认的空壳状态(可安全清理出 settings)。 */
+export function isCardPreciseRefSetEmpty(set: NaiCardPreciseRefSet): boolean {
+  return !set.refs.length && set.enabled && !set.ignoreGlobal && !set.useCardAvatar;
 }
 
 /**
@@ -1917,6 +2059,67 @@ function readLegacyVibeData(raw: unknown): NaiVibeData | null {
     encodings: normalizeVibeEncodings(o.encodings),
   };
   return data.image || data.thumbnail || Object.keys(data.encodings).length ? data : null;
+}
+
+function normalizePreciseRef(raw: unknown, seq: number): NaiPreciseRef | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Partial<NaiPreciseRef>;
+  const id = typeof o.id === 'string' && o.id ? o.id : `pref_${Date.now()}_${seq}`;
+  return {
+    id,
+    name: typeof o.name === 'string' && o.name ? o.name : `参考 ${seq + 1}`,
+    dataPath: typeof o.dataPath === 'string' ? o.dataPath : '',
+    thumbnailPath: typeof o.thumbnailPath === 'string' ? o.thumbnailPath : '',
+    enabled: typeof o.enabled === 'boolean' ? o.enabled : true,
+    refType: normalizePreciseRefType(o.refType),
+    preferSameOutfit: typeof o.preferSameOutfit === 'boolean' ? o.preferSameOutfit : true,
+    strength: clampPreciseRefStrength(o.strength),
+    fidelity: clampPreciseRefFidelity(o.fidelity),
+    matchName: typeof o.matchName === 'string' ? o.matchName.trim() : '',
+    group: typeof o.group === 'string' ? o.group.trim() : '',
+  };
+}
+
+function normalizeCardAvatarRef(raw: unknown): NaiCardAvatarRefOptions {
+  const def = defaultCardAvatarRefOptions();
+  if (!raw || typeof raw !== 'object') return def;
+  const o = raw as Partial<NaiCardAvatarRefOptions>;
+  return {
+    refType: normalizePreciseRefType(o.refType ?? def.refType),
+    preferSameOutfit: typeof o.preferSameOutfit === 'boolean' ? o.preferSameOutfit : def.preferSameOutfit,
+    strength: clampPreciseRefStrength(o.strength, def.strength),
+    fidelity: clampPreciseRefFidelity(o.fidelity, def.fidelity),
+    matchName: typeof o.matchName === 'string' ? o.matchName.trim() : '',
+  };
+}
+
+function normalizeCardPreciseRefs(raw: unknown): Record<string, NaiCardPreciseRefSet> {
+  const out: Record<string, NaiCardPreciseRefSet> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = key.trim();
+    if (!cleanKey || !value || typeof value !== 'object') continue;
+    const o = value as Partial<NaiCardPreciseRefSet>;
+    const refs: NaiPreciseRef[] = [];
+    if (Array.isArray(o.refs)) {
+      o.refs.forEach((item, i) => {
+        const ref = normalizePreciseRef(item, i);
+        if (ref) refs.push(ref);
+      });
+    }
+    const set: NaiCardPreciseRefSet = {
+      cardName: typeof o.cardName === 'string' ? o.cardName : '',
+      enabled: typeof o.enabled === 'boolean' ? o.enabled : true,
+      ignoreGlobal: typeof o.ignoreGlobal === 'boolean' ? o.ignoreGlobal : false,
+      useCardAvatar: typeof o.useCardAvatar === 'boolean' ? o.useCardAvatar : false,
+      avatarRef: normalizeCardAvatarRef(o.avatarRef),
+      refs,
+    };
+    // 无参考图且所有开关都是默认态的空壳不落盘,避免角色卡切来切去留一地空键
+    if (isCardPreciseRefSetEmpty(set)) continue;
+    out[cleanKey] = set;
+  }
+  return out;
 }
 
 function normalizeVibe(raw: unknown, seq: number): NaiVibe | null {
@@ -2134,6 +2337,7 @@ function normalizeNaiPlanFields(o: LegacyNaiRaw, base: NaiPlan): NaiPlan {
     vibeIds: Array.isArray(o.vibeIds)
       ? Array.from(new Set(o.vibeIds.filter((id): id is string => typeof id === 'string' && !!id)))
       : [],
+    usePreciseRefs: typeof o.usePreciseRefs === 'boolean' ? o.usePreciseRefs : base.usePreciseRefs,
     // 老配置缺这两个字段:回落默认 = 开着自然语言、不锁方向,即改动前的行为
     naturalLanguage: typeof o.naturalLanguage === 'boolean' ? o.naturalLanguage : base.naturalLanguage,
     orientationLock: normalizeOrientationLock(o.orientationLock),
@@ -2200,6 +2404,14 @@ function normalizeNai(raw: unknown, def: NaiSettings): NaiSettings {
     if ((rawVibe as { enabled?: unknown }).enabled === true) enabledVibeIds.push(vibe.id);
   });
 
+  const rawPreciseRefs: unknown[] = Array.isArray(o.preciseRefs) ? o.preciseRefs : [];
+  const preciseRefs: NaiPreciseRef[] = [];
+  rawPreciseRefs.forEach((rawRef, i) => {
+    const ref = normalizePreciseRef(rawRef, i);
+    if (ref) preciseRefs.push(ref);
+  });
+  const cardPreciseRefs = normalizeCardPreciseRefs(o.cardPreciseRefs);
+
   // 方案库:字段缺失 = 还没迁移过(空数组是脏数据,走下面的恒非空兜底,不重迁)
   const migrating = !Array.isArray(o.plans);
   const plans = migrating
@@ -2232,6 +2444,8 @@ function normalizeNai(raw: unknown, def: NaiSettings): NaiSettings {
     endpoints,
     artistPresets,
     vibes,
+    preciseRefs,
+    cardPreciseRefs,
     plans,
     activePlanId,
   };

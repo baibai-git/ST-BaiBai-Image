@@ -38,6 +38,18 @@ export interface GenerationVibe {
   effectiveStrength: number;
 }
 
+/** 一个实际叠加进请求的精准参考(Precise Reference)。 */
+export interface GenerationPreciseRef {
+  id: string;
+  name: string;
+  /** 实际发给官方接口的 base_caption(如 character / character_mainoutfit / character&style / style / costume)。 */
+  caption: string;
+  /** 实际发送的参考强度。 */
+  strength: number;
+  /** 实际发送的忠实度(V4.5 为 0–1;V5 无忠实度概念,恒为 1)。 */
+  fidelity: number;
+}
+
 /**
  * 采样参数快照。字段全部可选，两种后端各填各的 —— 加键即可扩展，不用改格式版本。
  * NAI 与 ComfyUI 对同一概念叫法不同（NAI 的 scale / ComfyUI 的 cfg）统一到 cfg，
@@ -92,12 +104,29 @@ export interface GenerationMeta {
   artist: GenerationArtist | null;
   /** NAI 实际叠加的 vibe（被跳过的不在内）；其它后端为空数组。 */
   vibes: GenerationVibe[];
+  /** NAI 实际叠加的精准参考(被跳过的不在内);老图与其它后端可能缺失此键。 */
+  preciseRefs?: GenerationPreciseRef[];
   params: GenerationParams;
 }
 
 /** 强度等小数展示：整数不带小数点，其余最多 3 位、去掉尾随 0。 */
 function round(value: number): string {
   return String(Math.round(value * 1000) / 1000);
+}
+
+const PRECISE_REF_CAPTION_LABELS: Record<string, string> = {
+  character: '角色',
+  character_mainoutfit: '角色(保留服装)',
+  'character&style': '角色+画风',
+  'character&style_anyoutfit': '角色+画风(不限服装)',
+  style: '画风',
+  costume: '服装',
+};
+
+function formatPreciseRef(ref: GenerationPreciseRef): string {
+  const label = PRECISE_REF_CAPTION_LABELS[ref.caption] ?? ref.caption;
+  const fid = Math.abs(ref.fidelity - 1) > 1e-6 ? `·忠实 ${round(ref.fidelity)}` : '';
+  return `${ref.name}[${label}] ×${round(ref.strength)}${fid}`;
 }
 
 function formatVibe(vibe: GenerationVibe): string {
@@ -126,6 +155,9 @@ export function formatGenerationMeta(meta: GenerationMeta): string {
   }
   if (meta.vibes.length) {
     lines.push(`Vibe: ${meta.vibes.map(formatVibe).join('、')}`);
+  }
+  if (meta.preciseRefs?.length) {
+    lines.push(`精准参考: ${meta.preciseRefs.map(formatPreciseRef).join('、')}`);
   }
   lines.push(`模型: ${meta.model}`);
   if (meta.width > 0 && meta.height > 0) {

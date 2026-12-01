@@ -91,4 +91,17 @@ describe('formatGenerationMeta', () => {
     const text = formatGenerationMeta(meta({ model: 'nai-diffusion-3', negative: '' }));
     expect(text).toBe('模型: nai-diffusion-3\n尺寸: 832×1216');
   });
+
+  it('renders preciseRefs snapshots with caption labels, strength and optional fidelity', () => {
+    const text = formatGenerationMeta(
+      meta({
+        model: 'nai-diffusion-5-full',
+        preciseRefs: [
+          { id: 'p1', name: '阿黛尔', caption: 'character_mainoutfit', strength: 1.5, fidelity: 1 },
+          { id: 'p2', name: '水彩风', caption: 'style', strength: 0.8, fidelity: 0.6 },
+        ],
+      }),
+    );
+    expect(text).toContain('精准参考: 阿黛尔[角色(保留服装)] ×1.5、水彩风[画风] ×0.8·忠实 0.6');
+  });
 });

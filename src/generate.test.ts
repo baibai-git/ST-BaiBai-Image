@@ -5,7 +5,8 @@ import { generateComfyImage } from '@/backends/comfyui';
 import { generateNaiImage } from '@/backends/nai';
 import { acquireNaiSlot } from '@/floor/genQueue';
 import { activeTagKind, backendStatus, decideSeed, generateImage, tagBlockReason } from '@/generate';
-import { activeNaiEndpoint, activeNaiPlan, newNaiEndpoint, newNaiPlan, settings, type NaiModel } from '@/state/settings';
+import { getContext } from '@/st/context';
+import { activeNaiEndpoint, activeNaiPlan, defaultCardAvatarRefOptions, newNaiEndpoint, newNaiPlan, settings, type NaiModel, type NaiPreciseRef } from '@/state/settings';
 
 vi.mock('@/backends/nai', async importOriginal => ({
   ...(await importOriginal<typeof import('@/backends/nai')>()),
@@ -16,6 +17,7 @@ vi.mock('@/backends/comfyui', async importOriginal => ({
   generateComfyImage: vi.fn(),
 }));
 vi.mock('@/floor/genQueue', () => ({ acquireNaiSlot: vi.fn() }));
+vi.mock('@/st/context', () => ({ getContext: vi.fn(() => null) }));
 
 function fakeResult() {
   return { url: 'data:image/png;base64,AAAA', filename: 'x.png', format: 'png', revoke: vi.fn() };
@@ -417,5 +419,129 @@ describe('comic routing', () => {
     expect(tagBlockReason({}, 'comic')).toContain('当前出图方案是漫画方案');
     expect(tagBlockReason({ kind: 'comic', layout }, 'illustration')).toContain('不是漫画方案');
     expect(tagBlockReason({ kind: 'comic', layout: null }, 'comic')).toContain('格式损坏');
+  });
+});
+
+describe('按 ST 角色卡隔离 + 全局精准参考解算(NAI)', () => {
+  function refItem(id: string, overrides: Partial<NaiPreciseRef> = {}): NaiPreciseRef {
+    return {
+      id,
+      name: id,
+      dataPath: `/user/files/${id}.json`,
+      thumbnailPath: `/user/files/${id}.jpg`,
+      enabled: true,
+      refType: 'character',
+      preferSameOutfit: false,
+      strength: 1,
+      fidelity: 1,
+      matchName: '',
+      group: '',
+      ...overrides,
+    };
+  }
+
+  beforeEach(() => {
+    settings.nai.preciseRefs = [];
+    settings.nai.cardPreciseRefs = {};
+    vi.mocked(getContext).mockReturnValue(null);
+  });
+
+  function mockCard(avatar: string, charName: string, userName = '旅行者') {
+    vi.mocked(getContext).mockReturnValue({
+      chat: [],
+      chatMetadata: {},
+      name1: userName,
+      name2: charName,
+      characterId: 0,
+      characters: [{ name: charName, avatar }],
+    } as never);
+  }
+
+  it('只带当前 ST 角色卡的参考图 + 全局参考,换卡后自动隔离不串场', async () => {
+    naiReady('nai-diffusion-5-full');
+    settings.nai.preciseRefs = [refItem('g_style', { refType: 'style' })];
+    settings.nai.cardPreciseRefs = {
+      'char:adele.png': {
+        cardName: '阿黛尔',
+        enabled: true,
+        ignoreGlobal: false,
+        useCardAvatar: true,
+        avatarRef: defaultCardAvatarRefOptions(),
+        refs: [refItem('c_adele')],
+      },
+      'char:yuki.png': {
+        cardName: '小雪',
+        enabled: true,
+        ignoreGlobal: true,
+        useCardAvatar: false,
+        avatarRef: defaultCardAvatarRefOptions(),
+        refs: [refItem('c_yuki')],
+      },
+    };
+
+    mockCard('adele.png', '阿黛尔');
+    await generateImage({ prompt: '1girl', seed: 1 });
+    expect(vi.mocked(generateNaiImage).mock.calls[0][0].preciseRefs?.map(r => r.id)).toEqual([
+      'card_avatar:adele.png',
+      'c_adele',
+      'g_style',
+    ]);
+
+    // 切到小雪卡(未开封面参考且设置了 ignoreGlobal):只带小雪卡的参考,绝不串入阿黛尔或全局
+    mockCard('yuki.png', '小雪');
+    await generateImage({ prompt: '1girl', seed: 2 });
+    expect(vi.mocked(generateNaiImage).mock.calls[1][0].preciseRefs?.map(r => r.id)).toEqual([
+      'c_yuki',
+    ]);
+  });
+
+  it('支持按出场角色 matchName(含 {{user}} 宏)条件触发,且受方案 usePreciseRefs 总开关控制', async () => {
+    naiReady('nai-diffusion-5-full');
+    mockCard('adele.png', '阿黛尔', '林风');
+    settings.nai.preciseRefs = [refItem('g_user', { matchName: '{{user}}' })];
+    settings.nai.cardPreciseRefs = {
+      'char:adele.png': {
+        cardName: '阿黛尔',
+        enabled: true,
+        ignoreGlobal: false,
+        useCardAvatar: false,
+        avatarRef: defaultCardAvatarRefOptions(),
+        refs: [refItem('c_always'), refItem('c_npc', { matchName: '凯文' })],
+      },
+    };
+
+    // 画面只有阿黛尔:只命中常驻 c_always
+    await generateImage({
+      prompt: '1girl',
+      characters: [{ name: '阿黛尔', tag: 'girl', nl: '' }],
+      seed: 1,
+    });
+    expect(vi.mocked(generateNaiImage).mock.calls[0][0].preciseRefs?.map(r => r.id)).toEqual([
+      'c_always',
+    ]);
+
+    // 画面出现玩家「林风」与「凯文」:三条全命中
+    await generateImage({
+      prompt: '2boys',
+      characters: [
+        { name: '林风', tag: 'boy', nl: '' },
+        { name: '凯文', tag: 'boy', nl: '' },
+      ],
+      seed: 2,
+    });
+    expect(vi.mocked(generateNaiImage).mock.calls[1][0].preciseRefs?.map(r => r.id)).toEqual([
+      'c_always',
+      'c_npc',
+      'g_user',
+    ]);
+
+    // 方案总开关关掉(草稿省点数模式):整批置空
+    activeNaiPlan().usePreciseRefs = false;
+    await generateImage({
+      prompt: '2boys',
+      characters: [{ name: '林风', tag: 'boy', nl: '' }],
+      seed: 3,
+    });
+    expect(vi.mocked(generateNaiImage).mock.calls[2][0].preciseRefs).toEqual([]);
   });
 });

@@ -23,6 +23,7 @@
  */
 
 import type { ImageCharacterPrompt } from '@/autoTag/protocol';
+import { resolveActivePreciseRefs } from '@/backends/preciseRefResolve';
 import { comfySimpleParams, composeNegative, composePositive, validateSimpleConfig, type SimpleGenValues } from '@/backends/comfyTemplates';
 import { generateComfyImage, randomSeed, type ComfyImageResult } from '@/backends/comfyui';
 import { buildMossPrompt, type ComicLayout } from '@/backends/mossLayout';
@@ -30,7 +31,9 @@ import { generateNaiImage, naiRandomSeed, naiSupportsCharacterPrompts } from '@/
 import { effectiveOrientation, parseSize, pickSize, type Orientation } from '@/backends/size';
 import { acquireNaiSlot } from '@/floor/genQueue';
 import type { GenerationMeta } from '@/generationMeta';
+import { getContext } from '@/st/context';
 import { imageTagKind, type ImageTagContent } from '@/st/imageTagRegex';
+import { readCurrentCardInfo } from '@/state/activeCard';
 import { activeComfyPreset, activeComfyServer, activeNaiEndpoint, activeNaiPlan, activeOrientationLock, effectiveComfyConn, effectiveNai, settings, type BackendId, type ComfyKind } from '@/state/settings';
 
 /** 一次生成的输入。与协议层 ImageInsertion 同形,但不含正文位置信息。 */
@@ -238,8 +241,27 @@ export async function generateImage(
     let result: ComfyImageResult;
     let meta: GenerationMeta;
     if (isNai) {
+      let runConfig = effectiveNai();
+      // 按当前 ST 角色卡(跨聊天共享、换卡隔离) + 全局参考 + 本次出场角色解算精准参考
+      const card = readCurrentCardInfo();
+      const cardSet = card.key ? settings.nai.cardPreciseRefs[card.key] : undefined;
+      const ctx = getContext();
+      const resolvedRefs = resolveActivePreciseRefs({
+        planEnabled: runConfig.usePreciseRefs !== false,
+        cardSet,
+        cardAvatar: card.avatar,
+        globalRefs: settings.nai.preciseRefs,
+        characters,
+        prompt: input.prompt,
+        nl: input.nl,
+        userName: ctx?.name1 ?? '',
+        charName: card.name || ctx?.name2 || '',
+      });
+      if (resolvedRefs.length) {
+        runConfig = { ...runConfig, preciseRefs: resolvedRefs };
+      }
       const output = await generateNaiImage(
-        effectiveNai(),
+        runConfig,
         // characters 原样透传:不支持的模型由 buildNaiParameters 自己滤掉(同一口径
         // naiSupportsCharacterPrompts),在这儿再滤一遍只会多一处会漂的判据
         { prompt: input.prompt, nl: input.nl ?? '', characters, seed: input.seed, size },

@@ -1,10 +1,14 @@
 <script setup lang="ts">
+import BbiSelect from '@/components/BbiSelect.vue';
 import BbiTextarea from '@/components/BbiTextarea.vue';
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import Icon from '@/components/Icon.vue';
 import ModalMask from '@/components/ModalMask.vue';
+import NaiPreciseRefPanel, { type CardAvatarSlot } from '@/pages/backend/panels/NaiPreciseRefPanel.vue';
 import { generateCharTags } from '@/autoTag/charAnchors';
 import { readBookMemory } from '@/autoTag/bookMemory';
+import { naiPreciseRefCaps } from '@/backends/nai';
+import { cardAvatarUrl } from '@/backends/preciseRefStore';
 import {
   CHAR_TAG_FIELDS,
   CHAR_TAG_FIELD_LABELS,
@@ -27,8 +31,19 @@ import {
   removeGlobalCharTag,
   upsertGlobalCharTag,
 } from '@/state/globalCharTags';
+import { activeCard, refreshActiveCard } from '@/state/activeCard';
+import {
+  activeNaiPlan,
+  defaultCardAvatarRefOptions,
+  ensureCardPreciseRefSet,
+  isCardPreciseRefSetEmpty,
+  settings,
+  type NaiCardAvatarRefOptions,
+  type NaiCardPreciseRefSet,
+  type NaiPreciseRef,
+} from '@/state/settings';
 import { getContext } from '@/st/context';
-import { computed, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 
 /**
  * 角色管理 —— 两层固定外貌库:
@@ -140,11 +155,88 @@ function addEntry(scope: Scope = 'chat') {
   historyOpen.value = false;
 }
 
+/* —— 当前 ST 角色卡(或群聊)的 NAI 精准参考(同卡跨聊天共享,换卡自动切换) —— */
+
+onMounted(() => {
+  refreshActiveCard();
+});
+
+const naiPlan = computed(() => activeNaiPlan());
+const naiRefCaps = computed(() => naiPreciseRefCaps(naiPlan.value.model));
+const cardRefSet = computed<NaiCardPreciseRefSet | null>(() =>
+  activeCard.key ? (settings.nai.cardPreciseRefs[activeCard.key] ?? null) : null,
+);
+const cardRefs = computed<NaiPreciseRef[]>(() => cardRefSet.value?.refs ?? []);
+const cardEnabled = computed<boolean>({
+  get: () => cardRefSet.value?.enabled ?? true,
+  set: value => {
+    if (!activeCard.key) return;
+    ensureCardPreciseRefSet(activeCard.key, activeCard.name).enabled = value;
+    pruneEmptyCardSet();
+  },
+});
+const cardIgnoreGlobal = computed<boolean>({
+  get: () => cardRefSet.value?.ignoreGlobal ?? false,
+  set: value => {
+    if (!activeCard.key) return;
+    ensureCardPreciseRefSet(activeCard.key, activeCard.name).ignoreGlobal = value;
+    pruneEmptyCardSet();
+  },
+});
+const cardAvatarSlot = computed<CardAvatarSlot | null>(() => {
+  if (!activeCard.key || !activeCard.avatar) return null;
+  return {
+    name: activeCard.name,
+    src: cardAvatarUrl(activeCard.avatar),
+    enabled: cardRefSet.value?.useCardAvatar ?? false,
+    options: cardRefSet.value?.avatarRef ?? defaultCardAvatarRefOptions(),
+  };
+});
+
+function setCardUseAvatar(value: boolean) {
+  if (!activeCard.key || !activeCard.avatar) return;
+  ensureCardPreciseRefSet(activeCard.key, activeCard.name).useCardAvatar = value;
+  pruneEmptyCardSet();
+}
+
+function patchCardAvatarOptions(patch: Partial<NaiCardAvatarRefOptions>) {
+  if (!activeCard.key || !activeCard.avatar) return;
+  const opt = ensureCardPreciseRefSet(activeCard.key, activeCard.name).avatarRef;
+  Object.assign(opt, patch);
+  pruneEmptyCardSet();
+}
+
+const cardUseAvatar = computed(() => !!cardAvatarSlot.value?.enabled);
+const cardTotalCount = computed(() => cardRefs.value.length + (cardUseAvatar.value ? 1 : 0));
+const cardActiveCount = computed(() => {
+  if (!cardEnabled.value) return 0;
+  return cardRefs.value.filter(r => r.enabled).length + (cardUseAvatar.value ? 1 : 0);
+});
+const globalActiveCount = computed(() =>
+  cardIgnoreGlobal.value ? 0 : settings.nai.preciseRefs.filter(r => r.enabled).length,
+);
+const cardTotalActiveWithGlobal = computed(() => cardActiveCount.value + globalActiveCount.value);
+
+function ensureCurrentCardRefList(): NaiPreciseRef[] {
+  return ensureCardPreciseRefSet(activeCard.key, activeCard.name).refs;
+}
+
+/** 若当前卡已无参考图且所有开关都是默认态,清掉空壳键避免 settings 留垃圾。 */
+function pruneEmptyCardSet() {
+  if (!activeCard.key) return;
+  const set = settings.nai.cardPreciseRefs[activeCard.key];
+  if (set && isCardPreciseRefSetEmpty(set)) {
+    delete settings.nai.cardPreciseRefs[activeCard.key];
+  }
+}
+
 /* —— 分区折叠(参照柏宝书「计划/悬念」)——
  * 标题行兼作折叠开关;折叠态是本机视图偏好,走 localStorage、不进设置(跨设备同步没意义)。 */
-const COLLAPSE_KEYS: Record<Scope, string> = {
+type FoldKey = Scope | 'cardRef';
+const COLLAPSE_KEYS: Record<FoldKey, string> = {
   global: 'bbi.ui.charGlobalCollapsed.v1',
   chat: 'bbi.ui.charChatCollapsed.v1',
+  cardRef: 'bbi.ui.charCardRefCollapsed.v1',
 };
 function loadCollapsed(key: string): boolean {
   try {
@@ -162,8 +254,10 @@ function persistCollapsed(key: string, value: boolean) {
 }
 const globalCollapsed = ref(loadCollapsed(COLLAPSE_KEYS.global));
 const chatCollapsed = ref(loadCollapsed(COLLAPSE_KEYS.chat));
-function toggleFold(scope: Scope) {
-  const target = scope === 'global' ? globalCollapsed : chatCollapsed;
+const cardRefCollapsed = ref(loadCollapsed(COLLAPSE_KEYS.cardRef));
+function toggleFold(scope: FoldKey) {
+  const target =
+    scope === 'global' ? globalCollapsed : scope === 'chat' ? chatCollapsed : cardRefCollapsed;
   target.value = !target.value;
   persistCollapsed(COLLAPSE_KEYS[scope], target.value);
 }
@@ -172,6 +266,7 @@ const globalFoldable = computed(() => globalCharTagLib.entries.length > 0);
 const globalShown = computed(() => !globalCollapsed.value || !globalFoldable.value);
 const chatFoldable = computed(() => chatEntries.value.length > 0);
 const chatShown = computed(() => !chatCollapsed.value || !chatFoldable.value);
+const cardRefShown = computed(() => !cardRefCollapsed.value);
 
 function closeEntry() {
   editingName.value = null;
@@ -332,6 +427,76 @@ function sourceLabel(entry: CharTagEntry): string {
     <p class="bbi-field-hint">
       角色固定外貌库:生成 tag 时 AI 照抄库中字段,@角色名 占位符也会被替换为库中最新外貌,稳定不漂移。
     </p>
+
+    <!-- ===== 当前角色卡的精准参考(NAI 4.5 / V5,跨本卡所有聊天共享、换卡自动切换) ===== -->
+    <div class="bbi-char-section bbi-card-ref-section">
+      <div class="bbi-char-section-head">
+        <button
+          class="bbi-fold-head"
+          type="button"
+          :aria-expanded="cardRefShown"
+          :title="cardRefShown ? '收起当前角色卡精准参考' : '展开当前角色卡精准参考'"
+          @click="toggleFold('cardRef')"
+        >
+          <Icon name="chevron" class="bbi-fold-caret" :class="{ 'is-collapsed': !cardRefShown }" />
+          <span class="bbi-field-label">
+            精准参考(NAI)
+            <span v-if="activeCard.key" class="bbi-card-badge">
+              {{ activeCard.kind === 'group' ? '群聊' : '角色卡' }} · {{ activeCard.name }}
+            </span>
+          </span>
+          <span v-if="cardTotalCount" class="bbi-count">
+            {{ cardActiveCount }}/{{ cardTotalCount }}
+          </span>
+        </button>
+      </div>
+      <div class="bbi-fold-wrap" :class="{ 'is-collapsed': !cardRefShown }">
+        <div class="bbi-fold-inner">
+          <p v-if="!activeCard.key" class="bbi-char-empty">
+            进入任意角色卡或群聊后,可在此配置属于该角色卡的专属参考图(同卡所有聊天共享,切卡自动隔离)。
+          </p>
+          <template v-else>
+            <div class="bbi-card-ref-bar">
+              <div class="bbi-card-ref-toggles">
+                <label class="bbi-card-ref-toggle" title="关闭后暂时停用本角色卡的所有参考图">
+                  <input v-model="cardEnabled" type="checkbox" class="bbi-checkbox" />
+                  启用本卡参考
+                </label>
+                <label class="bbi-card-ref-toggle" title="勾选后本角色卡不叠加 NAI 面板里的全局精准参考">
+                  <input v-model="cardIgnoreGlobal" type="checkbox" class="bbi-checkbox" />
+                  忽略全局参考
+                </label>
+              </div>
+              <span class="bbi-card-ref-meta">
+                <template v-if="globalActiveCount > 0">另叠加全局 {{ globalActiveCount }} 张 · </template>
+                <template v-if="cardTotalActiveWithGlobal > 0">
+                  至多 +{{ cardTotalActiveWithGlobal * 5 }} Anlas/图
+                </template>
+                <template v-else>点图卡编辑，右上角圆钮快捷开关</template>
+              </span>
+            </div>
+
+            <p v-if="settings.defaultBackend === 'nai' && !naiPlan.usePreciseRefs" class="bbi-card-ref-banner">
+              当前 NAI 出图方案「{{ naiPlan.name }}」已关闭精准参考总开关，出图时不会发送参考图。
+            </p>
+            <p v-else-if="settings.defaultBackend === 'nai' && !naiRefCaps.supported" class="bbi-card-ref-banner">
+              当前 NAI 方案模型不支持精准参考(Medium 档官方禁止)，切换为 NAI 5 Full / 5 Curated / 4.5 即生效。
+            </p>
+
+            <NaiPreciseRefPanel
+              scope="card"
+              :items="cardRefs"
+              :avatar-slot="cardAvatarSlot"
+              :dimmed="!cardEnabled"
+              :ensure-list="ensureCurrentCardRefList"
+              :on-mutated="pruneEmptyCardSet"
+              @update:avatar-enabled="setCardUseAvatar"
+              @update:avatar-options="patchCardAvatarOptions"
+            />
+          </template>
+        </div>
+      </div>
+    </div>
 
     <!-- ===== 全局角色库 ===== -->
     <div class="bbi-char-section">
@@ -1012,6 +1177,57 @@ function sourceLabel(entry: CharTagEntry): string {
   color: var(--bbi-ink-muted);
   background: var(--bbi-surface);
   border: 1px solid var(--bbi-line);
+}
+
+/* —— 当前角色卡精准参考区块 —— */
+.bbi-card-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 9px;
+  border: 1px solid var(--bbi-line);
+  border-radius: var(--bbi-radius-pill);
+  background: var(--bbi-surface-2);
+  color: var(--bbi-ink-soft);
+  font-size: 11px;
+  font-weight: 500;
+  vertical-align: middle;
+}
+.bbi-card-ref-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.bbi-card-ref-toggles {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.bbi-card-ref-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--bbi-ink-soft);
+  cursor: pointer;
+}
+.bbi-card-ref-meta {
+  font-size: 11.5px;
+  color: var(--bbi-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+.bbi-card-ref-banner {
+  margin: 0 0 10px;
+  padding: 7px 11px;
+  border-left: 2.5px solid var(--bbi-warning);
+  border-radius: 0 var(--bbi-radius-sm) var(--bbi-radius-sm) 0;
+  background: var(--bbi-warning-soft);
+  color: var(--bbi-ink);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .bbi-icon-mini {
