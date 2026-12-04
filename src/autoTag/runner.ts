@@ -18,6 +18,7 @@ import {
   type FocusSelection,
 } from '@/autoTag/focusPlan';
 import { resolveTagGenSelection } from '@/autoTag/presetMode';
+import { runWithBackupRetries } from '@/autoTag/retryWithBackup';
 import { beginGeneration, clearGeneration, consumeGeneration } from '@/autoTag/generationGate';
 import { autoTagProfile, buildAutoTagMessages, buildPresetWorldInfoScanPrompts } from '@/autoTag/prompt';
 import { rebaseImagePositions, type RebaseReport } from '@/autoTag/rebase';
@@ -62,7 +63,12 @@ import {
   serializeImageTag,
   stripImageTags,
 } from '@/st/imageTagRegex';
-import { getTagGenChannel, isCurrentChatExcluded, settings } from '@/state/settings';
+import {
+  getTagGenBackupChannel,
+  getTagGenChannel,
+  isCurrentChatExcluded,
+  settings,
+} from '@/state/settings';
 
 const processed = new Set<string>();
 const running = new Map<string, AbortController>();
@@ -415,6 +421,11 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const tagGenMode = selection.mode;
     const usePreset = tagGenMode !== 'independent';
     const presetName = selection.presetName;
+    const taskNote = slot
+      ? buildSlotTaskNote(rawSource, slot.seq)
+      : focusGroups
+        ? buildFocusTaskNote(focusGroups, profile.comic)
+        : buildWholeTaskNote(opts.note ?? '', profile.comic);
     const messages = await buildAutoTagMessages(
       context,
       floor,
@@ -422,11 +433,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       memory,
       preparedTarget,
       anchors.text,
-      slot
-        ? buildSlotTaskNote(rawSource, slot.seq)
-        : focusGroups
-          ? buildFocusTaskNote(focusGroups, profile.comic)
-          : buildWholeTaskNote(opts.note ?? '', profile.comic),
+      taskNote,
       profile,
       tagGenMode,
       focusGroups?.length ?? 0,
@@ -435,101 +442,177 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       ? buildPresetWorldInfoScanPrompts(context, floor, promptOptions.contextMessages)
       : undefined;
     const channel = getTagGenChannel();
+    const backupChannel = getTagGenBackupChannel();
     // 失败重试:请求异常与「返回无法解析/校验不通过」都视为可重试的异常(后者常见于模型没遵守协议);
     // 中止信号立即收手,不消耗重试。parseImagePlan 对坏输出抛错,「无画面」则是正常返回空数组。
     // 解析/校验放进 validate 回调:不过则请求历史如实记为失败(而非「HTTP 拿到文本」的绿色成功),
     // 错误原样抛回这里走重试——显示与行为同口径。
     const retries = Math.max(0, Math.floor(Number(settings.autoTag.retryCount) || 0));
-    let plan: ImagePlan | null = null;
-    let lastError = '';
-    for (let attempt = 0; attempt <= retries && !plan; attempt++) {
-      if (controller.signal.aborted) {
-        processed.delete(identity);
-        return;
-      }
-      try {
-        // parsed 用对象壳装着:validate 闭包写入,await 之后读取——请求成功 + 验收通过才非空。
-        // (直接 let 会被 TS 收窄成 null:闭包内的赋值控制流分析看不见。)
-        const parsed: { plan: ImagePlan | null } = { plan: null };
-        const validate = (raw: string) => {
-          // 漫画不受张数上下限约束(页数由 AI 按内容定),只要求至少一页。
-          // 选段的张数交给 assignFocusImages 按组核对,解析时先不卡(多出的那张可能正是某组要的)
-          const candidate = profile.comic
-            ? parseComicPlan(raw, preparedTarget.segments)
-            : parseImagePlan(
-                raw,
-                preparedTarget.segments,
-                focusGroups ? 0 : promptOptions.minImages,
-                focusGroups ? Number.MAX_SAFE_INTEGER : promptOptions.maxImages,
-              );
-          if (focusGroups) {
-            candidate.images = assignFocusImages(candidate.images, focusGroups, profile.comic);
+
+    const createValidator = () => {
+      const parsed: { plan: ImagePlan | null } = { plan: null };
+      const validate = (raw: string) => {
+        // 漫画不受张数上下限约束(页数由 AI 按内容定),只要求至少一页。
+        // 选段的张数交给 assignFocusImages 按组核对,解析时先不卡(多出的那张可能正是某组要的)
+        const candidate = profile.comic
+          ? parseComicPlan(raw, preparedTarget.segments)
+          : parseImagePlan(
+              raw,
+              preparedTarget.segments,
+              focusGroups ? 0 : promptOptions.minImages,
+              focusGroups ? Number.MAX_SAFE_INTEGER : promptOptions.maxImages,
+            );
+        if (focusGroups) {
+          candidate.images = assignFocusImages(candidate.images, focusGroups, profile.comic);
+        }
+        // 单槽重写忽略本次 changes,不校验建档 nl —— 校验它会为一份会被丢弃的
+        // changes 白白消耗重试次数。NAI 关了自然语言时协议不要 nl,也就不验。
+        if (
+          !slot &&
+          profile.naiCharPrompts &&
+          profile.nl &&
+          candidate.changes.some(change => change.field === 'new' && !change.nl?.trim())
+        ) {
+          throw new Error('NAI 4.5/V5 建档必须附带 nl 外貌描述');
+        }
+        parsed.plan = candidate;
+      };
+      return { validate, getPlan: () => parsed.plan };
+    };
+
+    const formatSource = (attempt: number, isBackup: boolean) => {
+      const prefix = isBackup ? '备用 · ' : '';
+      const retrySuffix = retries > 0 ? ` · 第 ${attempt + 1} 次` : '';
+      if (slot) return `${prefix}重写提示词(第 ${floor} 楼 · 第 ${slot.seq + 1} 张${retrySuffix})`;
+      if (focusGroups) return `${prefix}选段 tag(第 ${floor} 楼 · ${focusGroups.length} 组${retrySuffix})`;
+      if (retries > 0 || isBackup) return `${prefix}自动 tag(第 ${floor} 楼${retrySuffix})`;
+      return `自动 tag(第 ${floor} 楼)`;
+    };
+
+    let backupUsePreset = false;
+    let backupPresetName: string | undefined;
+    let backupMessages = messages;
+    let backupWiScanPrompts = wiScanPrompts;
+
+    const retryResult = await runWithBackupRetries<ImagePlan>({
+      retries,
+      signal: controller.signal,
+      hasBackup: Boolean(backupChannel),
+      runPrimary: async attempt => {
+        const { validate, getPlan } = createValidator();
+        const source = formatSource(attempt, false);
+        try {
+          if (usePreset) {
+            await requestViaPreset(messages, {
+              signal: controller.signal,
+              source,
+              validate,
+              presetName,
+              channel: channel ?? undefined,
+              worldInfoScanPrompts: wiScanPrompts,
+            });
+          } else if (channel) {
+            await requestCompletion(channel, messages, {
+              signal: controller.signal,
+              source,
+              validate,
+            });
+          } else {
+            await requestViaMainApi(messages, {
+              signal: controller.signal,
+              source,
+              validate,
+            });
           }
-          // 单槽重写忽略本次 changes,不校验建档 nl —— 校验它会为一份会被丢弃的
-          // changes 白白消耗重试次数。NAI 关了自然语言时协议不要 nl,也就不验。
-          if (
-            !slot &&
-            profile.naiCharPrompts &&
-            profile.nl &&
-            candidate.changes.some(change => change.field === 'new' && !change.nl?.trim())
-          ) {
-            throw new Error('NAI 4.5/V5 建档必须附带 nl 外貌描述');
+          const result = getPlan();
+          if (!result) throw new Error('未能解析出有效 tag');
+          return result;
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            console.warn(`[柏宝绘] 第 ${floor} 楼第 ${attempt + 1}/${retries + 1} 次生成 tag 失败`, error);
           }
-          parsed.plan = candidate;
-        };
-        // 有重试时给 source 带上第几次,历史里两条记录一眼看出是重试关系
-        const source = slot
-          ? `重写提示词(第 ${floor} 楼 · 第 ${slot.seq + 1} 张${retries > 0 ? ` · 第 ${attempt + 1} 次` : ''})`
-          : focusGroups
-            ? `选段 tag(第 ${floor} 楼 · ${focusGroups.length} 组${retries > 0 ? ` · 第 ${attempt + 1} 次` : ''})`
-          : retries > 0
-            ? `自动 tag(第 ${floor} 楼 · 第 ${attempt + 1} 次)`
-            : `自动 tag(第 ${floor} 楼)`;
-        if (usePreset) {
-          await requestViaPreset(messages, {
-            signal: controller.signal,
-            source,
-            validate,
-            presetName,
-            channel: channel ?? undefined,
-            worldInfoScanPrompts: wiScanPrompts,
-          });
-        } else if (channel) {
-          await requestCompletion(channel, messages, {
-            signal: controller.signal,
-            source,
-            validate,
-          });
-        } else {
-          await requestViaMainApi(messages, {
-            signal: controller.signal,
-            source,
-            validate,
-          });
+          throw error;
         }
-        if (controller.signal.aborted) {
-          processed.delete(identity);
-          return;
+      },
+      onFallback: async () => {
+        if (!backupChannel) return;
+        const backupLabel = backupChannel.name || backupChannel.model || '备用渠道';
+        console.warn(`[柏宝绘] 第 ${floor} 楼副 API 重试已达上限，切换至备用副 API「${backupLabel}」`);
+        toastr.info(`主副 API 重试失败，正在使用备用副 API「${backupLabel}」重试`, '柏宝绘');
+
+        const backupSelection = resolveTagGenSelection(backupChannel.id);
+        if (backupSelection.removedPreset) {
+          toastr.warning(`指定预设「${backupSelection.removedPreset}」已不存在，已切换为独立组装模式`, '柏宝绘');
         }
-        plan = parsed.plan;
-      } catch (error) {
-        if (controller.signal.aborted) {
-          processed.delete(identity);
-          return;
+        backupUsePreset = backupSelection.mode !== 'independent';
+        backupPresetName = backupSelection.presetName;
+        if (backupSelection.mode !== tagGenMode) {
+          backupMessages = await buildAutoTagMessages(
+            context,
+            floor,
+            promptOptions,
+            memory,
+            preparedTarget,
+            anchors.text,
+            taskNote,
+            profile,
+            backupSelection.mode,
+            focusGroups?.length ?? 0,
+          );
+          backupWiScanPrompts = backupUsePreset
+            ? buildPresetWorldInfoScanPrompts(context, floor, promptOptions.contextMessages)
+            : undefined;
         }
-        lastError = error instanceof Error ? error.message : String(error);
-        console.warn(`[柏宝绘] 第 ${floor} 楼第 ${attempt + 1}/${retries + 1} 次生成 tag 失败`, error);
-      }
-    }
-    if (!plan) {
-      // 重试耗尽:允许同一正文在后续重新渲染后再试
+      },
+      runBackup: async attempt => {
+        if (!backupChannel) throw new Error('备用副 API 未配置');
+        const { validate, getPlan } = createValidator();
+        const source = formatSource(attempt, true);
+        try {
+          if (backupUsePreset) {
+            await requestViaPreset(backupMessages, {
+              signal: controller.signal,
+              source,
+              validate,
+              presetName: backupPresetName,
+              channel: backupChannel,
+              worldInfoScanPrompts: backupWiScanPrompts,
+            });
+          } else {
+            await requestCompletion(backupChannel, backupMessages, {
+              signal: controller.signal,
+              source,
+              validate,
+            });
+          }
+          const result = getPlan();
+          if (!result) throw new Error('未能解析出有效 tag');
+          return result;
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            console.warn(
+              `[柏宝绘] 第 ${floor} 楼备用副 API 第 ${attempt + 1}/${retries + 1} 次生成 tag 失败`,
+              error,
+            );
+          }
+          throw error;
+        }
+      },
+    });
+
+    if (!retryResult.ok) {
       processed.delete(identity);
-      toastr.error(
-        `${lastError}${retries > 0 ? `(已自动重试 ${retries} 次)` : ''}`,
-        '柏宝绘自动 tag 失败',
-      );
+      if (retryResult.aborted) return;
+      // 重试耗尽:允许同一正文在后续重新渲染后再试
+      const suffix = retryResult.usedBackup
+        ? `(主/备用副 API 均已重试${retries > 0 ? ` ${retries} 次` : ''}失败)`
+        : retries > 0
+          ? `(已自动重试 ${retries} 次)`
+          : '';
+      toastr.error(`${retryResult.lastError}${suffix}`, '柏宝绘自动 tag 失败');
       return;
     }
+    const plan = retryResult.value;
 
     // 单槽重写不落 changes:首次全量分析已为整楼建过档,这里再应用一次只会产生
     // 重复的建档/变更记录;库文本已含本楼增量(见上面 entriesBefore),AI 照抄即可。

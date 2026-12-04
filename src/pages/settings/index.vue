@@ -95,6 +95,14 @@ const TAG_GEN_OPTIONS = computed(() => [
   { value: '', label: '跟随主 API' },
   ...settings.channels.map(c => ({ value: c.id, label: c.name || '未命名渠道' })),
 ]);
+const tagGenBackupSel = computed<string>({
+  get: () => settings.assignments.tagGenBackup,
+  set: v => (settings.assignments.tagGenBackup = v),
+});
+const TAG_GEN_BACKUP_OPTIONS = computed(() => [
+  { value: '', label: '不启用' },
+  ...settings.channels.map(c => ({ value: c.id, label: c.name || '未命名渠道' })),
+]);
 const tagGenModeSel = computed<string>({
   get: () => settings.apiPresets.mainApi.mode,
   set: v => {
@@ -115,6 +123,12 @@ function refreshStPresetNames(): void {
   const selection = resolveTagGenSelection();
   if (selection.removedPreset) {
     toastr.warning(`指定预设「${selection.removedPreset}」已不存在，已切换为独立组装模式`, '柏宝绘');
+  }
+  if (settings.assignments.tagGenBackup) {
+    const backupSelection = resolveTagGenSelection(settings.assignments.tagGenBackup);
+    if (backupSelection.removedPreset) {
+      toastr.warning(`指定预设「${backupSelection.removedPreset}」已不存在，已切换为独立组装模式`, '柏宝绘');
+    }
   }
 }
 const tagGenPresetSel = computed<string>({
@@ -346,8 +360,9 @@ function removeChannel(id: string) {
   const idx = list.findIndex(c => c.id === id);
   if (idx >= 0) list.splice(idx, 1);
   delete settings.apiPresets.channels[id];
-  // 清理指派:生成 tag 若指派了该渠道则清空(回落跟随主 API)
+  // 清理指派:生成 tag 或备用副 API 若指派了该渠道则清空
   if (settings.assignments.tagGen === id) settings.assignments.tagGen = '';
+  if (settings.assignments.tagGenBackup === id) settings.assignments.tagGenBackup = '';
 }
 
 const testing = ref<Record<string, string>>({});
@@ -737,6 +752,26 @@ async function confirmUpdate() {
             <p v-else class="bbi-field-hint">由插件独立组装提示词</p>
           </template>
           <p v-else class="bbi-field-hint">提示词方式在所选渠道的编辑窗口中设置</p>
+
+          <div class="bbi-assign">
+            <div class="bbi-assign-row">
+              <span class="bbi-field-label">备用副 API</span>
+              <BbiSelect
+                v-model="tagGenBackupSel"
+                :options="TAG_GEN_BACKUP_OPTIONS"
+                aria-label="备用副 API 渠道"
+              />
+            </div>
+          </div>
+          <p
+            v-if="settings.assignments.tagGenBackup && settings.assignments.tagGenBackup === settings.assignments.tagGen"
+            class="bbi-field-hint"
+          >
+            备用副 API 与当前主选渠道相同，不会触发切换。
+          </p>
+          <p v-else class="bbi-field-hint">
+            主副 API 重试次数耗尽仍失败或返回格式不正确时，自动改用备用渠道并按相同次数重试。
+          </p>
         </div>
 
         <hr class="bbi-rule" />

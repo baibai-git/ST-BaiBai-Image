@@ -62,7 +62,7 @@ describe('API 预设模式共享存储（baibai_api_preset_settings）', () => {
       },
     };
     const state = await hydrateWith(ext);
-    expect(state.assignments).toEqual({ tagGen: 'ch_1' });
+    expect(state.assignments).toEqual({ tagGen: 'ch_1', tagGenBackup: '' });
     expect(state.apiPresets).toEqual({
       mainApi: { mode: 'independent', presetName: '' },
       channels: {},
