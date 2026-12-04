@@ -1276,8 +1276,8 @@ export interface ImageSettings {
   nai: NaiSettings;
   /** 副 API 渠道列表(镜像共享存储;真身在 extensionSettings['baibai_api_channels']) */
   channels: ApiChannel[];
-  /** 任务指派(空串 = 跟随主 API,其余为渠道 id)。 */
-  assignments: { tagGen: string };
+  /** 任务指派(空串 = 跟随主 API / 不启用,其余为渠道 id)。 */
+  assignments: { tagGen: string; tagGenBackup: string };
   /** API 预设模式配置(镜像共享存储;真身在 extensionSettings['baibai_api_preset_settings'])。 */
   apiPresets: SharedApiPresetSettings;
   /** 自动判断并向正文插入生图 tag。 */
@@ -1624,7 +1624,7 @@ function defaults(): ImageSettings {
     comfyui: comfyDefaults(),
     nai: naiDefaults(),
     channels: [],
-    assignments: { tagGen: '' },
+    assignments: { tagGen: '', tagGenBackup: '' },
     apiPresets: apiPresetsDefaults(),
     autoTag: {
       enabled: true,
@@ -1694,6 +1694,16 @@ export function newChannel(): ApiChannel {
 export function getTagGenChannel(): ApiChannel | null {
   const id = settings.assignments.tagGen;
   if (!id) return null;
+  return settings.channels.find(c => c.id === id) ?? null;
+}
+
+/**
+ * 「备用副 API」当前指派的渠道。
+ * 未配置、与主选副 API 相同、或渠道已删时返回 null。
+ */
+export function getTagGenBackupChannel(): ApiChannel | null {
+  const id = settings.assignments.tagGenBackup;
+  if (!id || id === settings.assignments.tagGen) return null;
   return settings.channels.find(c => c.id === id) ?? null;
 }
 
@@ -2545,9 +2555,10 @@ function normalize(raw: unknown): ImageSettings {
   // 副 API 渠道:逐个补全字段并校验类型
   merged.channels = (Array.isArray(r.channels) ? r.channels : []).map(normalizeChannel);
   // 任务指派:嵌套对象,逐字段兜底。
-  const ra = (r.assignments ?? {}) as Partial<{ tagGen: string }>;
+  const ra = (r.assignments ?? {}) as Partial<{ tagGen: string; tagGenBackup: string }>;
   merged.assignments = {
     tagGen: typeof ra.tagGen === 'string' ? ra.tagGen : '',
+    tagGenBackup: typeof ra.tagGenBackup === 'string' ? ra.tagGenBackup : '',
   };
   merged.apiPresets = normalizeApiPresets(r.apiPresets);
   const rt = (r.autoTag ?? {}) as Partial<AutoTagSettings>;
@@ -2703,6 +2714,9 @@ function applySharedChannels(store: SharedChannelsStore): void {
   const ids = new Set(settings.channels.map(channel => channel.id));
   if (settings.assignments.tagGen && !ids.has(settings.assignments.tagGen)) {
     settings.assignments.tagGen = '';
+  }
+  if (settings.assignments.tagGenBackup && !ids.has(settings.assignments.tagGenBackup)) {
+    settings.assignments.tagGenBackup = '';
   }
   for (const id of Object.keys(settings.apiPresets.channels)) {
     if (!ids.has(id)) delete settings.apiPresets.channels[id];

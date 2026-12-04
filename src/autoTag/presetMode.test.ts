@@ -81,4 +81,27 @@ describe('指定预设失效回退', () => {
     mocks.settings.apiPresets.mainApi.presetName = '';
     expect(resolveTagGenSelection()).toEqual({ mode: 'named-preset', presetName: '', removedPreset: '' });
   });
+
+  it('支持按指定 channelId 独立解析备用渠道预设，不影响主渠道或主 API 配置', () => {
+    mocks.available = true;
+    mocks.settings.assignments.tagGen = 'ch_1';
+    mocks.settings.apiPresets.mainApi = { mode: 'independent', presetName: '' };
+    mocks.settings.apiPresets.channels.ch_1 = { mode: 'current-preset', presetName: '' };
+    mocks.settings.apiPresets.channels.ch_backup = { mode: 'named-preset', presetName: '备用预设' };
+
+    expect(resolveTagGenSelection('ch_backup')).toEqual({
+      mode: 'named-preset',
+      presetName: '备用预设',
+      removedPreset: '',
+    });
+
+    mocks.available = false;
+    expect(resolveTagGenSelection('ch_backup')).toEqual({
+      mode: 'independent',
+      removedPreset: '备用预设',
+    });
+    expect(mocks.settings.apiPresets.channels.ch_backup).toBeUndefined();
+    expect(mocks.settings.apiPresets.channels.ch_1).toEqual({ mode: 'current-preset', presetName: '' });
+    expect(mocks.settings.apiPresets.mainApi).toEqual({ mode: 'independent', presetName: '' });
+  });
 });
