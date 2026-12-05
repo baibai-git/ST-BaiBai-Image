@@ -15,7 +15,7 @@ const selection = computed({
   get: () => settings.autoTag.llmPresetId ?? '',
   set: (id: string) => { settings.autoTag.llmPresetId = id; },
 });
-const options = computed(() => [{ value: '', label: '内置提示词' }, ...list.value.map(p => ({ value: p.id, label: p.name }))]);
+const options = computed(() => [{ value: '', label: '不使用自定义预设' }, ...list.value.map(p => ({ value: p.id, label: p.name }))]);
 const current = computed(() => list.value.find(p => p.id === selection.value));
 const feedback = ref('');
 const busy = ref(false);
@@ -118,7 +118,7 @@ function remove() {
 
 <template>
   <Collapsible title="自定义预设" :open="false">
-    <p class="preset-hint">导入 st-chatu8 的 LLM 生图预设 JSON，保留条目顺序、角色、开关与关键词触发规则。选中后用于自动生成 tag 和 AI 重写提示词，出图渠道沿用当前设置。</p>
+    <p class="preset-hint">仅在「独立组装提示词」的插画流程中生效；ST 预设与漫画方案使用各自的提示词。</p>
     <label class="preset-field"><span>当前预设</span><BbiSelect v-model="selection" :options="options" aria-label="当前 LLM 生图预设" /></label>
     <div class="preset-actions">
       <input ref="input" type="file" accept=".json,application/json" multiple hidden @change="importFiles" />
@@ -128,7 +128,7 @@ function remove() {
       <button class="bbi-btn" type="button" :disabled="!current" @click="exportCurrent">导出</button>
       <button class="bbi-btn bbi-btn-danger" type="button" :disabled="!current" @click="deleting = true">删除</button>
     </div>
-    <p v-if="current" class="preset-hint">{{ current.entries.length }} 个条目 · {{ current.entries.filter(e => e.enabled).length }} 个启用。切回“内置提示词”即可恢复原有规则。</p>
+    <p v-if="current" class="preset-hint">{{ current.entries.length }} 个条目 · {{ current.entries.filter(e => e.enabled).length }} 个启用</p>
     <p v-if="feedback" class="preset-hint" role="status">{{ feedback }}</p>
   </Collapsible>
 

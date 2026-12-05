@@ -2,7 +2,8 @@ import type { ImageCharacterPrompt } from '@/autoTag/protocol';
 import { normalizeOrientation } from '@/backends/size';
 import { NaiError } from '@/backends/nai';
 import { ComfyUIError } from '@/backends/comfyui';
-import { backendStatus, decideSeed, generateImage } from '@/generate';
+import { activeTagKind, backendStatus, decideSeed, generateImage, type BackendStatus } from '@/generate';
+import type { GenerationMeta } from '@/generationMeta';
 import { saveExternalImage } from '@/floor/storage';
 import { getContext } from '@/st/context';
 import { serializeImageTag } from '@/st/imageTagRegex';
@@ -162,12 +163,25 @@ export function getCharacters(options: GetCharactersOptions = {}): PublicCharact
 /* —— 后端状态 —— */
 
 /**
+ * 公共接口眼里的后端状态:当前方案是漫画时一律算「未配置」。
+ * 第三方递进来的是插画提示词,漫画模型吃的是分镜 JSON,硬画只会出废图;
+ * 报在 configured 上,第三方按既有的 not_configured 分支就能处理,不必认识新错误码。
+ */
+function publicBackendStatus(): BackendStatus {
+  const status = backendStatus();
+  if (status.configured && activeTagKind() === 'comic') {
+    return { ...status, configured: false, reason: '当前出图方案是漫画方案，公共接口只支持插画' };
+  }
+  return status;
+}
+
+/**
  * 后端状态。**字段是白名单而非黑名单**:只挑这四项出去,
  * 而不是「把 status 整个递出去再删掉敏感字段」—— 后者日后往内部结构加字段时会静默泄漏。
  * 尤其 settings.nai.key 与各后端 url 绝不出现在这里。
  */
 export function getBackendStatus(): PublicBackendStatus {
-  const status = backendStatus();
+  const status = publicBackendStatus();
   return {
     apiVersion: PUBLIC_API_VERSION,
     pluginVersion: PLUGIN_VERSION,
@@ -242,7 +256,7 @@ export async function generate(
   }
 
   // 先报 not_configured,别让第三方等一个注定 401 的请求
-  const status = backendStatus();
+  const status = publicBackendStatus();
   if (!status.configured) {
     throw publicError('not_configured', status.reason || '柏宝绘出图后端未配置');
   }
@@ -281,7 +295,8 @@ export async function generate(
     let path: string | null = null;
     if (wantSave) {
       report({ phase: 'saving' });
-      path = await saveToGallery(request, prompt, nl, negative, characters, size, seed, result);
+      // 存实际出图的方向:渠道锁定时它与请求的 size 不同,图库里的 tag 要如实描述这张图
+      path = await saveToGallery(request, prompt, nl, negative, characters, output.size, seed, result, output.meta);
     }
     return {
       apiVersion: PUBLIC_API_VERSION,
@@ -315,6 +330,7 @@ async function saveToGallery(
   size: ReturnType<typeof normalizeOrientation>,
   seed: number,
   result: Parameters<typeof saveExternalImage>[3],
+  meta: GenerationMeta,
 ): Promise<string | null> {
   // 存的是 **tag 原文**(含 <bbi_image> 壳),不是拼好的展示文本:
   // 图库读侧写后要 parseImageTagContent 再 formatPromptText(与楼层卡片同一口径),
@@ -325,7 +341,7 @@ async function saveToGallery(
     getContext()?.name2?.trim() ||
     '未命名角色';
   try {
-    return await saveExternalImage(name, tag, seed, result);
+    return await saveExternalImage(name, tag, seed, result, meta);
   } catch (error) {
     console.warn('[柏宝绘] 公共接口生成的图片落盘失败（图片本身已返回给调用方）', error);
     return null;

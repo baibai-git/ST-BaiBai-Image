@@ -6,6 +6,7 @@ import type { Orientation } from '@/backends/size';
 import BbiTextarea from '@/components/BbiTextarea.vue';
 import Icon from '@/components/Icon.vue';
 import ModalMask from '@/components/ModalMask.vue';
+import { activeOrientationLock } from '@/state/settings';
 import { containsTagMarkup, type ImageTagContent } from '@/st/imageTagRegex';
 
 /**
@@ -28,6 +29,11 @@ const props = defineProps<{
   historyCount: number;
   /** 后端是否已配置好(未配置时「应用并重新生成」不可点)。 */
   configured: boolean;
+  /**
+   * 这条 tag 与当前方案类型对不上(典型:插画 tag 遇上漫画方案)。非空时 AI 重写与
+   * 「应用并重新生成」不可点——重写会按当前方案出一条对不上号的 tag,出图则注定被拒。
+   */
+  blockedReason?: string;
   /** 忙碌中(写回正在进行):禁用底部按钮,避免连点写两次。 */
   busy?: boolean;
   /**
@@ -73,6 +79,16 @@ const size = ref<Orientation>(props.content.size);
 const characters = ref<ImageCharacterPrompt[]>(
   props.content.characters.map(character => ({ ...character })),
 );
+
+/**
+ * 当前渠道的画幅锁(null = 未锁,见 settings.ts 的 activeOrientationLock)。
+ * 锁定时方向按钮显示锁定值并禁用:出图一律按锁走(generate.ts),这里再让人选只是个
+ * 不起作用的开关。草稿里的 size 不动——正文里记下的方向原样保留,渠道改回「自动」即恢复。
+ */
+const lockedSize = computed<Orientation | null>(() => {
+  const lock = activeOrientationLock();
+  return lock === 'auto' ? null : lock;
+});
 
 /** 换行折成空格:与 parseImageTagContent 的 oneLine 同口径(提示词里换行没有意义)。 */
 function oneLine(text: string): string {
@@ -142,6 +158,11 @@ const error = computed(() => {
 
 const canApply = computed(() => !error.value && !props.busy && !props.rewriting);
 
+/** AI 重写与「应用并重新生成」不可用的原因;空 = 可用。 */
+const drawBlocked = computed(
+  () => props.blockedReason || (props.configured ? '' : '请先在柏宝绘「渠道」页完成配置'),
+);
+
 /**
  * AI 重写落盘后,把新提示词读回输入框。
  *
@@ -175,7 +196,7 @@ function apply(regenerate: boolean): void {
 }
 
 function rewrite(): void {
-  if (props.busy || props.rewriting || !props.configured) return;
+  if (props.busy || props.rewriting || drawBlocked.value) return;
   emit('rewrite');
 }
 
@@ -241,12 +262,8 @@ onBeforeUnmount(() => {
           v-if="!rewriting"
           class="bbi-btn bbi-btn-sm"
           type="button"
-          :disabled="busy || !configured"
-          :title="
-            configured
-              ? '让 AI 重读本楼正文，把这一张的提示词重写一遍'
-              : '请先在柏宝绘「渠道」页完成配置'
-          "
+          :disabled="busy || !!drawBlocked"
+          :title="drawBlocked || '让 AI 重读本楼正文，把这一张的提示词重写一遍'"
           @click="rewrite"
         >
           <Icon name="sparkles" /> AI 重写提示词
@@ -311,25 +328,31 @@ onBeforeUnmount(() => {
         <div class="bbi-segmented" role="tablist" aria-label="画幅方向">
           <button
             class="bbi-seg"
-            :class="{ 'is-on': size === 'portrait' }"
+            :class="{ 'is-on': (lockedSize ?? size) === 'portrait' }"
             type="button"
             role="tab"
-            :aria-selected="size === 'portrait'"
+            :aria-selected="(lockedSize ?? size) === 'portrait'"
+            :disabled="!!lockedSize"
             @click="size = 'portrait'"
           >
             竖屏
           </button>
           <button
             class="bbi-seg"
-            :class="{ 'is-on': size === 'landscape' }"
+            :class="{ 'is-on': (lockedSize ?? size) === 'landscape' }"
             type="button"
             role="tab"
-            :aria-selected="size === 'landscape'"
+            :aria-selected="(lockedSize ?? size) === 'landscape'"
+            :disabled="!!lockedSize"
             @click="size = 'landscape'"
           >
             横屏
           </button>
         </div>
+        <span v-if="lockedSize" class="bbi-field-hint">
+          当前渠道已锁定{{ lockedSize === 'portrait' ? '竖屏' : '横屏' }},出图一律按此方向;
+          想按每张图各自的方向出,到「渠道」页尺寸旁改回「自动」。
+        </span>
       </div>
 
       <div class="bbi-modal-field">
@@ -388,8 +411,8 @@ onBeforeUnmount(() => {
         <button
           class="bbi-btn bbi-btn-primary"
           type="button"
-          :disabled="!canApply || !configured"
-          :title="configured ? '保存提示词并立即出图' : '请先在柏宝绘「渠道」页完成配置'"
+          :disabled="!canApply || !!drawBlocked"
+          :title="drawBlocked || '保存提示词并立即出图'"
           @click="apply(true)"
         >
           <Icon name="palette" /> 应用并重新生成

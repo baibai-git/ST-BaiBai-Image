@@ -21,6 +21,15 @@ export interface LlmPreset {
   variables: Record<string, string>;
 }
 
+export function activeLlmPreset(
+  options: { llmPresets?: LlmPreset[]; llmPresetId?: string },
+  mode: string,
+  comic: boolean,
+): LlmPreset | undefined {
+  if (mode !== 'independent' || comic) return undefined;
+  return options.llmPresets?.find(preset => preset.id === options.llmPresetId);
+}
+
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown> : null;

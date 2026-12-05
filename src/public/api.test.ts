@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { backendStatus, decideSeed, generateImage } from '@/generate';
+import { activeTagKind, backendStatus, decideSeed, generateImage } from '@/generate';
+import type { GenerationMeta } from '@/generationMeta';
 import { saveExternalImage } from '@/floor/storage';
 import {
   generate,
@@ -18,6 +19,7 @@ import {
 import { settings } from '@/state/settings';
 
 vi.mock('@/generate', () => ({
+  activeTagKind: vi.fn(() => 'illustration'),
   backendStatus: vi.fn(),
   decideSeed: vi.fn(() => 4242),
   generateImage: vi.fn(),
@@ -44,6 +46,20 @@ function fakeResult(url = 'data:image/png;base64,AAAA') {
   return { url, filename: 'x.png', format: 'png', revoke: vi.fn() };
 }
 
+function fakeMeta(): GenerationMeta {
+  return {
+    backend: 'nai',
+    model: 'nai-diffusion-4-5-full',
+    width: 832,
+    height: 1216,
+    positive: '',
+    negative: '',
+    artist: null,
+    vibes: [],
+    params: {},
+  };
+}
+
 function ready(overrides: Partial<ReturnType<typeof backendStatus>> = {}) {
   vi.mocked(backendStatus).mockReturnValue({
     backend: 'nai',
@@ -58,6 +74,7 @@ function ready(overrides: Partial<ReturnType<typeof backendStatus>> = {}) {
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(decideSeed).mockReturnValue(4242);
+  vi.mocked(activeTagKind).mockReturnValue('illustration');
   charTagLib.entries = [];
   setGlobalCharTagSource(() => []);
 });
@@ -111,9 +128,9 @@ describe('getCharacters', () => {
 
 describe('getBackendStatus', () => {
   it('exposes readiness without the api key or service url', () => {
-    settings.nai.key = 'pst-secret-key';
-    settings.nai.url = 'https://image.novelai.net';
-    settings.comfyui.url = 'http://127.0.0.1:8188';
+    settings.nai.endpoints[0].key = 'pst-secret-key';
+    settings.nai.endpoints[0].url = 'https://image.novelai.net';
+    settings.comfyui.servers[0].url = 'http://127.0.0.1:8188';
     ready();
 
     const status = getBackendStatus();
@@ -130,6 +147,14 @@ describe('getBackendStatus', () => {
   it('passes the human-readable reason through when not configured', () => {
     ready({ configured: false, reason: '未填写 NAI API Key' });
     expect(getBackendStatus()).toMatchObject({ configured: false, reason: '未填写 NAI API Key' });
+  });
+
+  it('reports a comic plan as not configured (third parties only send illustration prompts)', async () => {
+    ready({ backend: 'comfyui', supportsCharacters: false });
+    vi.mocked(activeTagKind).mockReturnValue('comic');
+    expect(getBackendStatus()).toMatchObject({ configured: false, reason: expect.stringContaining('漫画') });
+    await expect(generate({ prompt: '1girl' })).rejects.toMatchObject({ code: 'not_configured' });
+    expect(vi.mocked(generateImage)).not.toHaveBeenCalled();
   });
 });
 
@@ -175,7 +200,7 @@ describe('generate', () => {
     ready();
     const result = fakeResult();
     vi.mocked(generateImage).mockResolvedValue({
-      result, seed: 4242, backend: 'nai', charactersApplied: true,
+      result, seed: 4242, size: 'landscape', backend: 'nai', charactersApplied: true, meta: fakeMeta(),
     });
 
     await generate({
@@ -203,7 +228,7 @@ describe('generate', () => {
   it('reports charactersApplied=false when the backend dropped them (ComfyUI)', async () => {
     ready({ backend: 'comfyui', model: '默认工作流', supportsCharacters: false });
     vi.mocked(generateImage).mockResolvedValue({
-      result: fakeResult(), seed: 7, backend: 'comfyui', charactersApplied: false,
+      result: fakeResult(), seed: 7, size: 'portrait', backend: 'comfyui', charactersApplied: false, meta: fakeMeta(),
     });
 
     const out = await generate({ prompt: '1girl', characters: [{ name: 'a', tag: 'b' }] });
@@ -214,7 +239,7 @@ describe('generate', () => {
   it('saves to the gallery by default and skips it only when told to', async () => {
     ready();
     vi.mocked(generateImage).mockResolvedValue({
-      result: fakeResult(), seed: 4242, backend: 'nai', charactersApplied: false,
+      result: fakeResult(), seed: 4242, size: 'portrait', backend: 'nai', charactersApplied: false, meta: fakeMeta(),
     });
 
     const saved = await generate({ prompt: '1girl' });
@@ -227,17 +252,31 @@ describe('generate', () => {
 
     vi.mocked(saveExternalImage).mockClear();
     vi.mocked(generateImage).mockResolvedValue({
-      result: fakeResult(), seed: 4242, backend: 'nai', charactersApplied: false,
+      result: fakeResult(), seed: 4242, size: 'portrait', backend: 'nai', charactersApplied: false, meta: fakeMeta(),
     });
     const skipped = await generate({ prompt: '1girl', save: false });
     expect(skipped.path).toBeNull();
     expect(vi.mocked(saveExternalImage)).not.toHaveBeenCalled();
   });
 
+  it('records the size the image was actually drawn at, not the requested one (channel lock)', async () => {
+    ready();
+    vi.mocked(saveExternalImage).mockClear();
+    // 渠道锁横图:请求要竖,generateImage 回报实际按横出
+    vi.mocked(generateImage).mockResolvedValue({
+      result: fakeResult(), seed: 4242, size: 'landscape', backend: 'nai', charactersApplied: false, meta: fakeMeta(),
+    });
+
+    await generate({ prompt: '1girl', size: 'portrait' });
+    expect(vi.mocked(generateImage).mock.calls[0][0].size).toBe('portrait');
+    const [, tag] = vi.mocked(saveExternalImage).mock.calls[0];
+    expect(tag).toBe('<bbi_image>1girl<size>landscape</size></bbi_image>');
+  });
+
   it('still returns the image when saving to the gallery fails', async () => {
     ready();
     vi.mocked(generateImage).mockResolvedValue({
-      result: fakeResult(), seed: 4242, backend: 'nai', charactersApplied: false,
+      result: fakeResult(), seed: 4242, size: 'portrait', backend: 'nai', charactersApplied: false, meta: fakeMeta(),
     });
     vi.mocked(saveExternalImage).mockRejectedValueOnce(new Error('磁盘满了'));
     vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -251,14 +290,14 @@ describe('generate', () => {
     ready();
     const ok = fakeResult();
     vi.mocked(generateImage).mockResolvedValue({
-      result: ok, seed: 1, backend: 'nai', charactersApplied: false,
+      result: ok, seed: 1, size: 'portrait', backend: 'nai', charactersApplied: false, meta: fakeMeta(),
     });
     await generate({ prompt: '1girl', save: false });
     expect(ok.revoke).toHaveBeenCalledTimes(1);
 
     const failing = fakeResult('blob:http://x/y');
     vi.mocked(generateImage).mockResolvedValue({
-      result: failing, seed: 1, backend: 'nai', charactersApplied: false,
+      result: failing, seed: 1, size: 'portrait', backend: 'nai', charactersApplied: false, meta: fakeMeta(),
     });
     vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 404 })));
     await expect(generate({ prompt: '1girl', save: false })).rejects.toMatchObject({
@@ -271,7 +310,7 @@ describe('generate', () => {
   it('never lets a third-party progress callback break the generation', async () => {
     ready();
     vi.mocked(generateImage).mockResolvedValue({
-      result: fakeResult(), seed: 1, backend: 'nai', charactersApplied: false,
+      result: fakeResult(), seed: 1, size: 'portrait', backend: 'nai', charactersApplied: false, meta: fakeMeta(),
     });
     vi.spyOn(console, 'warn').mockImplementation(() => {});
 

@@ -47,7 +47,6 @@ const channel: ApiChannel = {
   maxTokens: 1024,
   timeoutSec: 60,
   stream: false,
-  prefill: true,
   excludeParams: [],
   reasoningEffort: '',
 };
@@ -236,6 +235,32 @@ describe('readSseContent:流式', () => {
       '',
     ].join('\n');
     await expect(readSseContent(sseResponse(sse))).resolves.toBe('答案!');
+  });
+
+  it('上游忽略 stream:true 直接返回非流式 JSON 时自动回退提取 content', async () => {
+    const payload = {
+      id: 'chatcmpl-nonstream',
+      object: 'chat.completion',
+      choices: [{ index: 0, message: { role: 'assistant', content: '{"images":[],"changes":[]}' }, finish_reason: 'stop' }],
+    };
+    await expect(readSseContent(jsonResponse(payload))).resolves.toBe('{"images":[],"changes":[]}');
+    // 透传时无 Content-Type 头且末尾无换行也能正常回退
+    const bytes = new TextEncoder().encode(JSON.stringify(payload));
+    const bareResp = new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(bytes);
+          controller.close();
+        },
+      }),
+    );
+    await expect(readSseContent(bareResp)).resolves.toBe('{"images":[],"changes":[]}');
+  });
+
+  it('上游忽略 stream:true 但返回非流式 error JSON 时抛出具体错误信息', async () => {
+    await expect(
+      readSseContent(jsonResponse({ error: { message: '模型过载' } })),
+    ).rejects.toThrow('模型过载');
   });
 });
 
