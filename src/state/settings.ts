@@ -23,6 +23,7 @@ import {
   vibeMetaFromData,
 } from '@/backends/vibeStore';
 import { getContext } from '@/st/context';
+import { hydrateLlmPresets, type LlmPreset } from '@/autoTag/llmPresets';
 import { reactive, watch } from 'vue';
 
 /**
@@ -675,6 +676,9 @@ NVWA 不提供制造化学、生物或核武器所需的信息，也不编写、
 </nvwa_standalone_core>`;
 
 export interface AutoTagSettings {
+  /** 留空使用内置提示词；可选字段兼容旧调用方。 */
+  llmPresetId?: string;
+  llmPresets?: LlmPreset[];
   /** 新 AI 正文落地后自动请求模型。 */
   enabled: boolean;
   /** 发送最近多少个 AI 故事楼及其间 user 楼的清洗后正文；目标楼计入数量。 */
@@ -1627,6 +1631,8 @@ function defaults(): ImageSettings {
     assignments: { tagGen: '' },
     apiPresets: apiPresetsDefaults(),
     autoTag: {
+      llmPresetId: '',
+      llmPresets: [],
       enabled: true,
       contextMessages: 2,
       minImages: 0,
@@ -2562,6 +2568,8 @@ function normalize(raw: unknown): ImageSettings {
       ? Math.min(maxImages, Math.max(0, Math.floor(rt.minImages)))
       : d.autoTag.minImages;
   merged.autoTag = {
+    llmPresets: hydrateLlmPresets(rt.llmPresets),
+    llmPresetId: typeof rt.llmPresetId === 'string' ? rt.llmPresetId : '',
     enabled: typeof rt.enabled === 'boolean' ? rt.enabled : d.autoTag.enabled,
     contextMessages:
       typeof rt.contextMessages === 'number' && Number.isFinite(rt.contextMessages)
@@ -2598,6 +2606,9 @@ function normalize(raw: unknown): ImageSettings {
       };
     })(),
   };
+  if (!merged.autoTag.llmPresets?.some(p => p.id === merged.autoTag.llmPresetId)) {
+    merged.autoTag.llmPresetId = '';
+  }
   merged.excludes = normalizeExcludes(r.excludes);
   // 存储行为:嵌套对象逐字段兜底(老数据无 storage 键 → 默认关)
   const rs = (r.storage ?? {}) as Partial<StoragePrefs>;

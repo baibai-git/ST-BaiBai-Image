@@ -1,3 +1,5 @@
+import { activeLlmPreset } from '@/autoTag/llmPresets';
+import { parsePresetImagePlan } from '@/autoTag/presetProtocol';
 import { requestCompletion, requestViaMainApi, requestViaPreset } from '@/api/client';
 import { readBookMemory } from '@/autoTag/bookMemory';
 import {
@@ -400,11 +402,12 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     // 单槽重写:协议强制「恰好 1 张」,并把该槽位当前提示词与其余槽位摘要带给模型
     // (锚住同一个画面、别抢别人的画面)。min/max 要同时覆盖 build 的规则文案与下面的
     // parse 校验,只改一处会自相矛盾。选段同理:恰好每组一张。
-    const promptOptions = slot
-      ? { ...settings.autoTag, minImages: 1, maxImages: 1 }
-      : focusGroups
-        ? { ...settings.autoTag, minImages: focusGroups.length, maxImages: focusGroups.length }
-        : settings.autoTag;
+    const fixedImageCount = slot ? 1 : focusGroups?.length;
+    const promptOptions = {
+      ...settings.autoTag,
+      minImages: fixedImageCount ?? settings.autoTag.minImages,
+      maxImages: fixedImageCount ?? settings.autoTag.maxImages,
+    };
     // 协议形态开跑时快照一次:写协议、验收与收尾同一份,用户中途拨开关也不会前后不一
     const profile = autoTagProfile();
     // 开跑时快照生成方式与指定预设;已删除的指定预设自动回退独立模式,不让生成卡死。
@@ -415,6 +418,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const tagGenMode = selection.mode;
     const usePreset = tagGenMode !== 'independent';
     const presetName = selection.presetName;
+    const useLlmPreset = !!activeLlmPreset(promptOptions, tagGenMode, profile.comic);
     const messages = await buildAutoTagMessages(
       context,
       floor,
@@ -454,14 +458,13 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         const validate = (raw: string) => {
           // 漫画不受张数上下限约束(页数由 AI 按内容定),只要求至少一页。
           // 选段的张数交给 assignFocusImages 按组核对,解析时先不卡(多出的那张可能正是某组要的)
+          const minImages = focusGroups ? 0 : promptOptions.minImages;
+          const maxImages = focusGroups ? Number.MAX_SAFE_INTEGER : promptOptions.maxImages;
           const candidate = profile.comic
             ? parseComicPlan(raw, preparedTarget.segments)
-            : parseImagePlan(
-                raw,
-                preparedTarget.segments,
-                focusGroups ? 0 : promptOptions.minImages,
-                focusGroups ? Number.MAX_SAFE_INTEGER : promptOptions.maxImages,
-              );
+            : useLlmPreset
+              ? parsePresetImagePlan(raw, preparedTarget.segments, minImages, maxImages, profile.naiCharPrompts)
+              : parseImagePlan(raw, preparedTarget.segments, minImages, maxImages);
           if (focusGroups) {
             candidate.images = assignFocusImages(candidate.images, focusGroups, profile.comic);
           }
