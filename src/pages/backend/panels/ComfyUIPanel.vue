@@ -30,7 +30,9 @@ import ModalMask from '@/components/ModalMask.vue';
 import {
   activeComfyPreset,
   BUILTIN_COMFY_PROMPT_SETS,
+  BUILTIN_PROMPT_HINTS,
   builtinComfyPromptSet,
+  CAST_MODES,
   COMFY_KINDS,
   comfyPromptSetFor,
   comfyServerFor,
@@ -39,6 +41,7 @@ import {
   newComfyPromptSet,
   newComfyServer,
   newComfyWorkflow,
+  normalizeCastMode,
   ORIENTATION_LOCKS,
   settings,
   type ComfyKind,
@@ -137,8 +140,14 @@ function closePlan() {
 
 /** 新建/复制都直接打开它的编辑窗,但不抢「当前」:一套还没配好的方案顶上去只会出不了图。 */
 function addWorkflow() {
-  // 新方案沿用当前方案的渠道:多数人只有一个,省得每次新建都再选一遍
-  const preset = newComfyWorkflow(`方案 ${settings.comfyui.workflows.length + 1}`, comfyServerFor(active.value).id);
+  // 新方案沿用当前方案的渠道、提示词(插画)与出场策略:多数人共用一套,省得每次新建都再选一遍
+  const current = active.value;
+  const preset: ComfyWorkflowPreset = {
+    ...newComfyWorkflow(`方案 ${settings.comfyui.workflows.length + 1}`, comfyServerFor(current).id),
+    ...(current.kind === 'illustration'
+      ? { promptSetId: comfyPromptSetFor(current).id, castMode: current.castMode }
+      : {}),
+  };
   settings.comfyui.workflows.push(preset);
   openPlan(preset);
 }
@@ -229,6 +238,22 @@ const planPromptSetId = computed<string>({
   },
 });
 
+const planPromptSetHint = computed(() => {
+  const set = comfyPromptSetFor(plan.value);
+  return BUILTIN_PROMPT_HINTS[set.id] ?? (set.baseId ? `自定义（基于${builtinComfyPromptSet(set.kind, set.baseId).name.replace(/\(内置\)$/, '')}）` : '自定义提示词');
+});
+
+const castModeOptions = CAST_MODES.map(m => ({ value: m.value, label: m.label }));
+const planCastMode = computed<string>({
+  get: () => plan.value.castMode,
+  set: v => {
+    plan.value.castMode = normalizeCastMode(v);
+  },
+});
+const planCastModeDesc = computed(
+  () => CAST_MODES.find(m => m.value === plan.value.castMode)?.desc ?? '',
+);
+
 /* ============ 提示词库 ============ */
 
 type PromptTab = 'spec' | 'thinking';
@@ -252,6 +277,8 @@ const NL_SPEC_MACRO = {
 interface PromptEditing {
   id: string;
   kind: ComfyKind;
+  /** 关联的内置基线 id(用于空串回落、恢复内置、以及与基线相同时存空串)。 */
+  baseId: string;
   /** 内置:只读,只能复制成自己的。 */
   readonly: boolean;
   /** 新建/复制:点「完成」才入库,取消即什么都没发生。 */
@@ -273,11 +300,15 @@ const promptText = computed<string>({
   },
 });
 
-/** 库列表第二行:谁在用它(改共享提示词前一眼能看到波及面)。 */
+/** 库列表第二行:定位说明 + 谁在用它(改共享提示词前一眼能看到用途与波及面)。 */
 function promptSetMeta(set: ComfyPromptSet): string {
   const users = plansUsingPromptSet(set.id);
   const usage = users.length ? `${planNames(users)}在用` : '';
-  if (isBuiltinComfyPromptSet(set.id)) return usage ? `内置 · ${usage}` : '内置 · 只读,随插件更新';
+  if (isBuiltinComfyPromptSet(set.id)) {
+    const hint = BUILTIN_PROMPT_HINTS[set.id];
+    const parts = [hint, usage || '只读,随插件更新'].filter(Boolean);
+    return parts.join(' · ');
+  }
   return usage || '暂无方案使用';
 }
 
@@ -289,9 +320,16 @@ function uniquePromptSetName(base: string): string {
   return `${base} ${i}`;
 }
 
-/** 空串 = 回落内置:草稿载入时展开成内置原文,方便直接在其上改。 */
-function loadPromptDraft(source: ComfyPromptSet, name: string) {
-  const builtin = builtinComfyPromptSet(source.kind);
+/** 推导出某套提示词对应的同类型内置基线 id。 */
+function promptBaseId(kind: ComfyKind, source: ComfyPromptSet | null): string {
+  if (!source) return builtinComfyPromptSet(kind).id;
+  if (isBuiltinComfyPromptSet(source.id)) return builtinComfyPromptSet(kind, source.id).id;
+  return builtinComfyPromptSet(kind, source.baseId).id;
+}
+
+/** 空串 = 回落对应内置:草稿载入时展开成对应内置原文,方便直接在其上改。 */
+function loadPromptDraft(source: ComfyPromptSet, name: string, baseId: string) {
+  const builtin = builtinComfyPromptSet(source.kind, baseId);
   promptDraft.name = name;
   promptDraft.spec = source.spec.trim() || builtin.spec;
   promptDraft.thinking = source.thinking.trim() || builtin.thinking;
@@ -299,33 +337,40 @@ function loadPromptDraft(source: ComfyPromptSet, name: string) {
 }
 
 function openPromptSet(set: ComfyPromptSet, planId = '') {
+  const baseId = promptBaseId(set.kind, set);
   editingPrompt.value = {
     id: set.id,
     kind: set.kind,
+    baseId,
     readonly: isBuiltinComfyPromptSet(set.id),
     isNew: false,
     planId,
   };
-  loadPromptDraft(set, set.name);
+  loadPromptDraft(set, set.name, baseId);
 }
 
 function openPlanPromptSet() {
   openPromptSet(comfyPromptSetFor(plan.value), plan.value.id);
 }
 
-/** 新建与复制都走「先开草稿、完成才入库」;来源为空即新建(预填同类型内置)。 */
+/** 新建与复制都走「先开草稿、完成才入库」;来源为空即新建(预填同类型默认内置)。 */
 function startNewPromptSet(kind: ComfyKind, source: ComfyPromptSet | null = null, planId = '') {
-  const base = source && !isBuiltinComfyPromptSet(source.id) ? `${source.name} 副本` : `我的${kindLabel(kind)}提示词`;
-  const set = newComfyPromptSet(kind, uniquePromptSetName(base));
-  editingPrompt.value = { id: set.id, kind, readonly: false, isNew: true, planId };
-  loadPromptDraft(source ?? set, set.name);
+  const baseId = promptBaseId(kind, source);
+  const rawName = source
+    ? isBuiltinComfyPromptSet(source.id)
+      ? `${source.name.replace(/\(内置\)$/, '')} 自定义`
+      : `${source.name} 副本`
+    : `我的${kindLabel(kind)}提示词`;
+  const set = newComfyPromptSet(kind, uniquePromptSetName(rawName), baseId);
+  editingPrompt.value = { id: set.id, kind, baseId, readonly: false, isNew: true, planId };
+  loadPromptDraft(source ?? set, set.name, baseId);
 }
 
-/** 内置弹窗里的「复制为自定义」:原地转成新建草稿,内容即内置原文,方案关联一并带过去。 */
+/** 内置弹窗里的「复制为自定义」:原地转成新建草稿,保留当前这套内置原文与 baseId,方案关联一并带过去。 */
 function forkBuiltinInEditor() {
   const e = editingPrompt.value;
   if (!e) return;
-  startNewPromptSet(e.kind, builtinComfyPromptSet(e.kind), e.planId);
+  startNewPromptSet(e.kind, builtinComfyPromptSet(e.kind, e.baseId), e.planId);
 }
 
 function closePromptSet() {
@@ -335,14 +380,23 @@ function closePromptSet() {
 function savePromptSet() {
   const e = editingPrompt.value;
   if (!e || e.readonly) return;
-  const builtin = builtinComfyPromptSet(e.kind);
-  // 与内置一字不差就存空串:回落内置、随插件版本更新(同设置页自定义提示词口径)
+  const builtin = builtinComfyPromptSet(e.kind, e.baseId);
+  const defaultBuiltin = builtinComfyPromptSet(e.kind);
+  // 与所基于的内置一字不差就存空串:回落对应内置、随插件版本更新(同设置页自定义提示词口径)
   const spec = promptDraft.spec.trim() === builtin.spec.trim() ? '' : promptDraft.spec;
   const thinking = promptDraft.thinking.trim() === builtin.thinking.trim() ? '' : promptDraft.thinking;
   const name = promptDraft.name.trim() || '未命名提示词';
+  const baseId = builtin.id !== defaultBuiltin.id ? builtin.id : undefined;
 
   if (e.isNew) {
-    settings.comfyui.promptSets.push({ id: e.id, name, kind: e.kind, spec, thinking });
+    settings.comfyui.promptSets.push({
+      id: e.id,
+      name,
+      kind: e.kind,
+      spec,
+      thinking,
+      ...(baseId ? { baseId } : {}),
+    });
     const plan = settings.comfyui.workflows.find(w => w.id === e.planId);
     if (plan && plan.kind === e.kind) plan.promptSetId = e.id;
   } else {
@@ -355,15 +409,24 @@ function savePromptSet() {
     target.name = name;
     target.spec = spec;
     target.thinking = thinking;
+    if (baseId) target.baseId = baseId;
+    else delete target.baseId;
   }
   closePromptSet();
 }
 
-/** 「恢复内置」只重置当前页签:两页各自独立,一键清两页太容易误伤。 */
+/** 「恢复内置」只重置当前页签,并恢复回本条对应的那套内置。 */
 function resetPromptTab() {
   const e = editingPrompt.value;
-  if (e) promptDraft[promptTab.value] = builtinComfyPromptSet(e.kind)[promptTab.value];
+  if (e) promptDraft[promptTab.value] = builtinComfyPromptSet(e.kind, e.baseId)[promptTab.value];
 }
+
+const promptResetLabel = computed(() => {
+  const e = editingPrompt.value;
+  if (!e) return '恢复内置';
+  const baseName = builtinComfyPromptSet(e.kind, e.baseId).name.replace(/\(内置\)$/, '');
+  return `恢复「${baseName}」`;
+});
 
 function insertPromptMacro(token: string) {
   promptArea.value?.insertAtCursor(token);
@@ -973,7 +1036,10 @@ function applyAssist() {
               />
             </div>
             <div class="grp-row">
-              <span class="grp-label">提示词</span>
+              <span class="grp-label">
+                提示词
+                <small class="grp-sub">{{ planPromptSetHint }}</small>
+              </span>
               <span class="grp-ctl">
                 <BbiSelect
                   class="grp-ctl-w is-short"
@@ -1001,6 +1067,19 @@ function applyAssist() {
         <section class="grp-sec">
           <div class="grp-cap">画面</div>
           <div class="grp">
+            <!-- 漫画为多格叙事,不适用单图出场角色策略 -->
+            <div v-if="!isComic" class="grp-row">
+              <span class="grp-label">
+                出场角色
+                <small class="grp-sub">{{ planCastModeDesc }}</small>
+              </span>
+              <BbiSelect
+                class="grp-ctl-w"
+                v-model="planCastMode"
+                :options="castModeOptions"
+                aria-label="出场角色策略"
+              />
+            </div>
             <div class="grp-row">
               <span class="grp-label">画幅方向</span>
               <div
@@ -1408,10 +1487,10 @@ function applyAssist() {
             <button
               class="bbi-btn bbi-btn-danger"
               type="button"
-              title="只重置当前页签,另一页不动"
+              title="只重置当前页签为对应内置原文,另一页不动"
               @click="resetPromptTab"
             >
-              <Icon name="refresh" /> 恢复内置
+              <Icon name="refresh" /> {{ promptResetLabel }}
             </button>
             <span class="bbi-modal-foot-spacer"></span>
             <button class="bbi-btn" type="button" @click="closePromptSet">取消</button>

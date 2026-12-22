@@ -37,6 +37,7 @@ src/
 │   └── iconFallback.ts# 注入按钮的字体图标兜底(防美化主题清空图标)
 ├── state/             # 全局状态与持久化
 │   ├── settings.ts    # ★ 设置模型 + hydrate/persist/迁移 + 跨插件共享渠道存储
+│   ├── builtinPrompts.ts # 新增内置提示词文本(NAI / ComfyUI 各自的「电影镜头」与「涩图特化」)
 │   ├── ui.ts          # 窗口开关/主题/导航/悬浮球;activePage 存 localStorage
 │   │                  # (纯浏览态都走 localStorage:渠道页签记忆同理,在 backend/index.vue)
 │   ├── history.ts     # 请求历史(LLM 推理+生图)模块级内存 store,刻意不持久化
@@ -263,12 +264,26 @@ runForFloor(floor, opts)
 - `lockedSize`(`activeOrientationLock()`,见 §6 画幅锁):锁定时协议的 size 规则改成「每张都填锁定值」,
   示例 JSON 也填它——让 AI **按锁定画幅构图**,而不是照竖图写完再被出图端强转横图;
   未锁照旧「拿不准就填 portrait」。runner 收尾再把 size 统一改记锁定值,tag 里记的方向与实际画幅一致。
+- `castMode`(`activeCastMode()`):挂在每个出图方案的「画面」区块(`NaiPlan.castMode` /
+  `ComfyWorkflowPreset.castMode`,老方案缺字段回落 `'auto'`,漫画方案恒为 `'auto'`),提供五档
+  `auto | char-only | user-only | pair | group`。`prompt.ts` 据此动态改写规则 6,点名 `context.name1` /
+  `context.name2`(群聊不硬贴 `name2`),其中 `char-only` 对与玩家的互动按三档自适应切第一人称 POV
+  (`pov / pov hands / pov crotch`)并附防穿帮条款(NAI 禁为镜头外者建 `characters[]`,人数 tag 只数完整可见者)。
+  只管取景不影响 `changes` 建档,且用户手写的【画面要求】优先级更高。
 
-全部可编辑提示词(破限/规范/思维链)在 `state/settings.ts` 有内置默认常量
-(`DEFAULT_*_PROMPT`/`DEFAULT_*_SPEC`),留空回落默认 —— 改默认提示词内容先看这里。
+全部可编辑提示词(破限/规范/思维链)在 `state/settings.ts` 与 `state/builtinPrompts.ts` 有内置常量
+(`DEFAULT_*` + 电影镜头 / 涩图特化),留空按用户条目的 `baseId`(缺省回落同类型默认)精准回落内置。
 
-⚠ **设置页只暴露两对规范/思维链:ComfyUI 与 NAI**,后者存在 `naiV5Spec` / `naiV5Thinking`
-(键名带 V5 是历史命名,内容对 4.5 同样适用,面板标签已改成不提代数的「NAI 规范/思维链」)。
+⚠ **设置页的「自定义提示词」现仅保留跨后端共用的破限词(`jailbreak`)**:
+- ComfyUI 的书写规范与思维链已迁入 `settings.comfyui.promptSets`(由方案的 `promptSetId` 引用;
+  插画内置三套 `builtin_illust` 标准插画 / `builtin_illust_cinematic` 电影镜头 / `builtin_illust_nsfw` 涩图特化,
+  漫画内置一套 `builtin_comic`);
+- NAI(4.5/V5) 的书写规范与思维链同样已迁入 `settings.nai.promptSets`(由方案的 `promptSetId` 引用;
+  内置三套 `builtin_nai` 标准插画 / `builtin_nai_cinematic` 电影镜头 / `builtin_nai_nsfw` 涩图特化)。
+  老用户在设置页改过的 `autoTag.prompts.naiV5Spec` / `naiV5Thinking` 在首次升级时由
+  `foldLegacyNaiPromptSets` 折成一套「我的 NAI 提示词」并挂给全部方案,老键名保留作迁移来源。
+  用户从任意内置条「复制为自定义」时记录可选字段 `baseId`,只改一页时另一页留空仍回落对应那套内置,
+  点「恢复内置」也恢复回对应那套。
 另有 `naiSpec` / `naiThinking` 是 4.5 以下的单串 tag 版本,随旧模型下线(见 §6 `NAI_MODELS`)
 **已无 UI 入口**:可选模型只剩 4.5/V5 → `naiCharPromptsOn` 恒真 → 那两份永远走不到。
 键与常量都刻意保留(不动存量 settings、不动旧模型标识的协议分支与回归锁),
@@ -687,7 +702,7 @@ genState 同构(chatId|messageId|swipeId|seq),重建后按 key 认领。手动�
   订阅者用 `onSettingsReady(cb)` 等 hydrate 完成(如 ui.ts 回灌主题)。
 - **ComfyUI 工作流库**:`settings.comfyui.workflows`(`ComfyWorkflowPreset[]`)+ `activeWorkflowId`。
   - 一条预设 = 名字 + `mode`(custom/simple 互斥)+ 工作流 JSON + `simple` 参数 + `naturalLanguage` + 横竖尺寸
-    + `orientationLock`(画幅锁,见 §6;老预设缺字段落 `'auto'`)。
+    + `orientationLock`(画幅锁,见 §6;老预设缺字段落 `'auto'`)+ `castMode`(出场角色策略,插画生效,老预设落 `'auto'`)。
     这些跟着工作流走而非留在渠道级,因为它们是**底模的属性**(Illustrious 要短 tag + 832×1216,
     Flux 要自然语言 + 1024 方图);留在渠道级的话每次切工作流还得手改两处。
     `url` 反过来仍是渠道级(一台服务器跑所有工作流)。
@@ -702,10 +717,15 @@ genState 同构(chatId|messageId|swipeId|seq),重建后按 key 认领。手动�
   - 工作流 JSON 随设置整体进 `settings.json`(单套数 KB–数十 KB)。刻意**没有**像 Vibe 那样搬去 `user/files`:
     量级差两个数量级。若日后设置保存变慢,这里是第一嫌疑人。
 - **NAI 出图方案库**(0.3.5):`settings.nai.plans`(`NaiPlan[]`)+ `activePlanId`,形状对齐 ComfyUI 工作流库。
-  一套方案 = 名字 + 接入点引用(`endpointId`)+ 模型 + 画师串引用(`artistId`,空 = 不用)
-  + 采样参数 + 叠加的 vibe(`vibeIds`)+「生成自然语言」+ 画幅锁 + 横竖尺寸。起因是用户反馈
+  一套方案 = 名字 + 接入点引用(`endpointId`)+ 提示词引用(`promptSetId`)+ 模型 + 画师串引用(`artistId`,空 = 不用)
+  + 采样参数 + 叠加的 vibe(`vibeIds`)+「生成自然语言」+ 出场角色(`castMode`)+ 画幅锁 + 横竖尺寸。起因是用户反馈
   「换风格要改好几处、设置散、覆盖关系看不懂」:换一套画风原本要分别动模型、画师串、vibe 开关、质量词,
-  现在一个下拉整套切换。三个库(接入点 / 画师串 / vibe)仍是全局的,方案只存引用。
+  现在一个下拉整套切换。四个库(接入点 / 提示词 / 画师串 / vibe)仍是全局的,方案只存引用。
+  - **NAI 提示词库**(`settings.nai.promptSets`,与 `comfyui.promptSets` 同构):每套成对存放 `spec` + `thinking` + 可选 `baseId`,
+    留空分别回落 `baseId` 对应的内置那份(缺省回落 `DEFAULT_NAI_V5_SPEC` / `DEFAULT_NAI_V5_THINKING`);
+    内置只读列表 `BUILTIN_NAI_PROMPT_SETS`(标准插画 / 电影镜头 / 涩图特化)不入库、随插件版本更新。方案按 `promptSetId` 引用,
+    正被方案引用的条目不可删;`normalizeNai` 首次迁移(靠 `promptSets` 字段有无判断)把老 `autoTag.prompts.naiV5Spec/naiV5Thinking`
+    的非空改动折成「我的 NAI 提示词」并挂给全部方案,悬空 `promptSetId` 回落 `BUILTIN_NAI_PROMPT_ID`,用户条目冒用任意内置 id 自动重分配。
   - **并发不进方案,跟接入点走**(`NaiEndpoint.concurrency`):它是 genQueue 的闸门,管的是「这个站/账号同时几张」,
     不属于任何一套画风;按方案存会让切方案顺手改了限流。
   - **正/负面词跟画师串走**:当前画师串对应字段有值就只用它,留空才回落模型官方词
@@ -714,8 +734,9 @@ genState 同构(chatId|messageId|swipeId|seq),重建后按 key 认领。手动�
     仅为兼容保留存储,不再参与出图,也不需要「套用」复制。
   - **vibe 勾选按方案存**(`vibeIds`,老数据的逐张 `enabled` 已删除)。模型不支持 vibe 时(V5)勾选**原样保留**、
     出图跳过 —— 见 §6 nai.ts 的「V5 不支持 Vibe」。删 vibe 时从所有方案的 vibeIds 里一并移除。
-  - **引用修复**(normalizeNai 收尾,三种口径各不相同):`endpointId` 悬空回落 `endpoints[0]`;
-    `artistId` 悬空清成 `''`(内置 `bi_*` 不算悬空);`vibeIds` 逐条剔除不存在的 id 并去重。
+  - **引用修复**(normalizeNai 收尾,四种口径各不相同):`endpointId` 悬空回落 `endpoints[0]`;
+    `promptSetId` 悬空回落 `BUILTIN_NAI_PROMPT_ID`;`artistId` 悬空清成 `''`(内置 `bi_*` 不算悬空);
+    `vibeIds` 逐条剔除不存在的 id 并去重。
     `activePlanId` 悬空回落 `plans[0]`;`plans` 恒非空(空数组补一套出厂方案)。
   - **存量迁移**(`foldLegacyNaiPlan`,靠 `plans` 键有无判断;空数组按脏数据处理、不重迁):老的渠道级
     平铺字段原样折成唯一一套「默认方案」,`activeEndpointId` / `activeArtistId` 成为方案的引用;
