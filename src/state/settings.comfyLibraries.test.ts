@@ -129,4 +129,43 @@ describe('ComfyUI 三库迁移', () => {
     expect(settings.comfyui.servers).toHaveLength(1);
     expect(settings.comfyui.servers[0].url).toBe('http://x:1');
   });
+
+  it('ComfyUI 多套内置提示词、baseId 与 castMode(漫画恒回落 auto)清洗正确', async () => {
+    const {
+      settings,
+      BUILTIN_COMFY_CINEMATIC_ID,
+      BUILTIN_COMFY_NSFW_ID,
+      BUILTIN_COMFY_COMIC_ID,
+      activeCastMode,
+      comfyPromptSetFor,
+    } = await hydrate({
+      defaultBackend: 'comfyui',
+      comfyui: {
+        promptSets: [
+          { id: 'ps_nsfw', name: '改涩图', kind: 'illustration', spec: 'S', thinking: '', baseId: 'builtin_illust_nsfw' },
+          // 漫画条指定了插画的 baseId:类型不符应剔除
+          { id: 'ps_mismatch', name: '错配基线', kind: 'comic', spec: 'S', thinking: '', baseId: 'builtin_illust_nsfw' },
+        ],
+        workflows: [
+          { id: 'wf_1', name: '电影', kind: 'illustration', promptSetId: 'builtin_illust_cinematic', castMode: 'group' },
+          { id: 'wf_2', name: '涩图', kind: 'illustration', promptSetId: 'builtin_illust_nsfw', castMode: 'user-only' },
+          // 漫画方案指定插画内置 → 错配回落漫画内置;activeCastMode 恒为 auto
+          { id: 'wf_3', name: '漫画', kind: 'comic', promptSetId: 'builtin_illust_nsfw', castMode: 'char-only' },
+        ],
+        activeWorkflowId: 'wf_1',
+      },
+    });
+    const [w1, w2, w3] = settings.comfyui.workflows;
+    expect(w1.promptSetId).toBe(BUILTIN_COMFY_CINEMATIC_ID);
+    expect(w2.promptSetId).toBe(BUILTIN_COMFY_NSFW_ID);
+    expect(w3.promptSetId).toBe(BUILTIN_COMFY_COMIC_ID);
+    expect(comfyPromptSetFor(w1).id).toBe(BUILTIN_COMFY_CINEMATIC_ID);
+    expect(w1.castMode).toBe('group');
+    expect(w2.castMode).toBe('user-only');
+    expect(activeCastMode()).toBe('group');
+    settings.comfyui.activeWorkflowId = 'wf_3';
+    expect(activeCastMode()).toBe('auto');
+    expect(settings.comfyui.promptSets[0].baseId).toBe(BUILTIN_COMFY_NSFW_ID);
+    expect(settings.comfyui.promptSets[1].baseId).toBeUndefined();
+  });
 });

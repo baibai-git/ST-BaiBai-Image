@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import Icon from '@/components/Icon.vue';
 import { modalHost } from '@/state/ui';
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
 
 /**
  * 自绘下拉选择(替代原生 <select>):触发器与弹出菜单都跟随 --bbi-* 主题,
@@ -29,6 +29,8 @@ const menu = ref<HTMLElement | null>(null);
 const menuStyle = ref<Record<string, string>>({});
 /** 键盘/悬停高亮项索引 */
 const activeIndex = ref(0);
+/** 打开时触发器所属的 ShadowRoot(用于监听不穿透 shadow 边界的 scroll 事件) */
+let scrollShadowRoot: ShadowRoot | null = null;
 
 const current = computed(() => props.options.find(o => o.value === props.modelValue) ?? null);
 
@@ -45,35 +47,67 @@ function openMenu() {
   const below = window.innerHeight - rect.bottom - MENU_GAP - VIEWPORT_MARGIN;
   const upward = below < estimated && rect.top - VIEWPORT_MARGIN > below;
   const space = upward ? rect.top - MENU_GAP - VIEWPORT_MARGIN : below;
+  const maxH = Math.max(96, Math.min(MENU_MAX_HEIGHT, space));
+  // 永远用 top 定位,绝不用 bottom:
+  // ST 在 html 上挂了 -webkit-transform:translateZ(0) 且移动端把 body 设成 position:fixed,
+  // 导致 html 作为 position:fixed 的包含块但高度塌成 0。在此环境下 bottom:Xpx 会被算成
+  // 负的 top(整个菜单飞到视口上方不可见)。向上翻时先按估算高度暂定 top,渲染后用真实高度精修。
   menuStyle.value = {
     left: `${rect.left}px`,
     width: `${rect.width}px`,
-    maxHeight: `${Math.max(96, Math.min(MENU_MAX_HEIGHT, space))}px`,
-    ...(upward
-      ? { top: 'auto', bottom: `${window.innerHeight - rect.top + MENU_GAP}px` }
-      : { top: `${rect.bottom + MENU_GAP}px`, bottom: 'auto' }),
+    maxHeight: `${maxH}px`,
+    top: upward
+      ? `${Math.max(VIEWPORT_MARGIN, rect.top - MENU_GAP - Math.min(estimated, maxH))}px`
+      : `${rect.bottom + MENU_GAP}px`,
+    bottom: 'auto',
   };
   activeIndex.value = Math.max(
     0,
     props.options.findIndex(o => o.value === props.modelValue),
   );
   open.value = true;
-  document.addEventListener('mousedown', onDocMousedown, true);
+  if (upward) {
+    // 用渲染后的真实菜单高度把底边严丝合缝贴到触发器上方(避免估算偏差留缝或遮挡触发器)
+    void nextTick(() => {
+      if (!open.value || !menu.value || !trigger.value) return;
+      const curRect = trigger.value.getBoundingClientRect();
+      const realH = menu.value.getBoundingClientRect().height;
+      menuStyle.value = {
+        ...menuStyle.value,
+        top: `${Math.max(VIEWPORT_MARGIN, curRect.top - MENU_GAP - realH)}px`,
+      };
+    });
+  }
+  document.addEventListener('pointerdown', onOutsidePointerDown, true);
   document.addEventListener('keydown', onDocKeydown, true);
   // 菜单是视口级 fixed,不随内容滚动;滚动/缩放时直接关掉,比重算位置干净。
-  // (菜单最高 240px、选项就几个,自身几乎不会出现内部滚动,故不排除菜单内滚动。)
-  document.addEventListener('scroll', closeOnViewportChange, true);
+  // scroll 事件 composed:false 不穿透 Shadow DOM 边界,必须同时挂在所属 ShadowRoot 上,
+  // 否则滚动 .bbi-body 或弹窗 .bbi-modal 时监听永远收不到、菜单留在原地脱节。
+  document.addEventListener('scroll', onScroll, true);
+  const root = el.getRootNode();
+  scrollShadowRoot = root instanceof ShadowRoot ? root : null;
+  scrollShadowRoot?.addEventListener('scroll', onScroll, true);
   window.addEventListener('resize', closeOnViewportChange);
 }
 
 function closeMenu(restoreFocus = false) {
   if (!open.value) return;
   open.value = false;
-  document.removeEventListener('mousedown', onDocMousedown, true);
+  document.removeEventListener('pointerdown', onOutsidePointerDown, true);
   document.removeEventListener('keydown', onDocKeydown, true);
-  document.removeEventListener('scroll', closeOnViewportChange, true);
+  document.removeEventListener('scroll', onScroll, true);
+  scrollShadowRoot?.removeEventListener('scroll', onScroll, true);
+  scrollShadowRoot = null;
   window.removeEventListener('resize', closeOnViewportChange);
   if (restoreFocus) trigger.value?.focus();
+}
+
+function onScroll(event: Event) {
+  // 滚动发生在下拉菜单自身列表内时不关菜单,只关背景容器/弹窗滚动
+  if (menu.value && (event.target === menu.value || (event.target instanceof Node && menu.value.contains(event.target)))) {
+    return;
+  }
+  closeMenu();
 }
 
 function closeOnViewportChange() {
@@ -90,7 +124,7 @@ function pick(option: { value: string }) {
   closeMenu(true);
 }
 
-function onDocMousedown(event: MouseEvent) {
+function onOutsidePointerDown(event: Event) {
   // composedPath 穿透 shadow root;点到触发器或菜单内部都不算外部
   const path = event.composedPath();
   if (trigger.value && path.includes(trigger.value)) return;

@@ -22,6 +22,16 @@ import {
   vibeFingerprint,
   vibeMetaFromData,
 } from '@/backends/vibeStore';
+import {
+  COMFY_CINEMATIC_SPEC,
+  COMFY_CINEMATIC_THINKING,
+  COMFY_NSFW_SPEC,
+  COMFY_NSFW_THINKING,
+  NAI_CINEMATIC_SPEC,
+  NAI_CINEMATIC_THINKING,
+  NAI_NSFW_SPEC,
+  NAI_NSFW_THINKING,
+} from '@/state/builtinPrompts';
 import { getContext } from '@/st/context';
 import { reactive, watch } from 'vue';
 
@@ -73,6 +83,26 @@ export const COMFY_KINDS: { value: ComfyKind; label: string }[] = [
   { value: 'comic', label: '漫画' },
 ];
 
+/**
+ * 出场角色策略:控制画面取景偏向哪些人物。挂在每个出图方案的「画面」区块里,
+ * 切方案时随画幅/提示词规范一并切换。只影响画面取景与入画名单,不影响角色建档。
+ */
+export type CastMode = 'auto' | 'char-only' | 'user-only' | 'pair' | 'group';
+
+export const CAST_MODES: { value: CastMode; label: string; desc: string }[] = [
+  { value: 'auto', label: '自动', desc: '按剧情自然取舍，优先突出主要角色与核心互动' },
+  { value: 'char-only', label: '仅角色（不含我）', desc: '玩家不作为完整人物出镜，肢体/亲密互动自动转第一人称 POV' },
+  { value: 'user-only', label: '仅主角（只画我）', desc: '始终以玩家主角为唯一核心主体，适合自设控或换装展示' },
+  { value: 'pair', label: '双人同框优先', desc: '玩家与主角色同在场时优先画双人同框互动' },
+  { value: 'group', label: '群像优先', desc: '多角色在场时优先拉宽构图，保留多位主要角色与群体互动' },
+];
+
+const CAST_MODE_VALUES = new Set<string>(CAST_MODES.map(m => m.value));
+
+export function normalizeCastMode(value: unknown): CastMode {
+  return typeof value === 'string' && CAST_MODE_VALUES.has(value) ? (value as CastMode) : 'auto';
+}
+
 /** 一台 ComfyUI 服务器。多个方案可共用一台;被方案引用时不可删。 */
 export interface ComfyServer {
   id: string;
@@ -92,10 +122,12 @@ export interface ComfyPromptSet {
   id: string;
   name: string;
   kind: ComfyKind;
-  /** 书写规范;留空回落同类型内置那份。 */
+  /** 书写规范;留空回落 baseId 对应的内置那份(缺省回落同类型默认内置)。 */
   spec: string;
-  /** 输出前思考清单;留空回落同类型内置那份。 */
+  /** 输出前思考清单;留空回落 baseId 对应的内置那份(缺省回落同类型默认内置)。 */
   thinking: string;
+  /** 可选:本自定义提示词所基于的内置 id(从某套内置复制而来时记录,供留空回落与「恢复内置」定位)。 */
+  baseId?: string;
 }
 
 /**
@@ -130,6 +162,8 @@ export interface ComfyWorkflowPreset extends SizePair {
   naturalLanguage: boolean;
   /** 画幅锁:auto = 由自动 tag 判定横竖;portrait/landscape = 这套工作流一律出该方向(见 size.ts)。 */
   orientationLock: OrientationLock;
+  /** 出场角色策略:auto / char-only / user-only / pair / group(仅插画方案生效)。 */
+  castMode: CastMode;
 }
 
 /**
@@ -399,13 +433,31 @@ export interface NaiEndpoint {
 }
 
 /**
- * 一套 NAI 出图方案:「从哪个站发、用什么模型、什么画风、怎么采样」打包在一起,切过去全套生效。
+ * 一套 NAI 的 AI 写提示词文本:书写规范 + 思维链,成对存放(与 ComfyPromptSet 同构)。
+ * 多个 NAI 出图方案可共用一套,改一处全部生效——切方案时顺带切走规范与思维链。
+ *
+ * 内置的一套(BUILTIN_NAI_PROMPT_SET)不入库,按 id 解析、只读、随插件版本更新;
+ * 想改就复制成自己的(同 ComfyUI 内置提示词、NAI 内置画师串的口径)。
+ */
+export interface NaiPromptSet {
+  id: string;
+  name: string;
+  /** 书写规范;留空回落 baseId 对应的内置那份(缺省回落 DEFAULT_NAI_V5_SPEC)。 */
+  spec: string;
+  /** 输出前思考清单;留空回落 baseId 对应的内置那份(缺省回落 DEFAULT_NAI_V5_THINKING)。 */
+  thinking: string;
+  /** 可选:本自定义提示词所基于的内置 id(从某套内置复制而来时记录,供留空回落与「恢复内置」定位)。 */
+  baseId?: string;
+}
+
+/**
+ * 一套 NAI 出图方案:「从哪个站发、用什么模型、什么画风、用哪套提示词规范、怎么采样」打包在一起,切过去全套生效。
  *
  * 方案通过 artistId 引用一整套画风:画师串正文 + 它绑定的质量词 / 负面词;
  * 正/负面分别按「画师串值 → 当前模型官方词」回落,不再读方案级旧字段。
  *
- * 接入点、画师串、vibe 是**引用**:三个库全局共享,多个方案共用一个站、一条画师串、
- * 一张 vibe,改一处全部生效。vibe 强度挂在 vibe 上(全方案共用),方案只记「叠加哪几张」。
+ * 接入点、画师串、vibe、提示词是**引用**:几个库全局共享,多个方案共用一个站、一条画师串、
+ * 一张 vibe、一套提示词,改一处全部生效。vibe 强度挂在 vibe 上(全方案共用),方案只记「叠加哪几张」。
  * 同时出图数不进方案:限流是接入点/账号级的事(见 NaiEndpoint.concurrency)。
  */
 export interface NaiPlan extends SizePair {
@@ -414,6 +466,8 @@ export interface NaiPlan extends SizePair {
   name: string;
   /** 引用的接入点 id;悬空时回落第一条(地址是必需品,不能落空)。 */
   endpointId: string;
+  /** 引用的提示词 id(用户库或内置);悬空时 normalize 回落内置(BUILTIN_NAI_PROMPT_ID)。 */
+  promptSetId: string;
   model: NaiModel;
   /**
    * 引用的画师串 id。**空串 = 不使用画师串**,是有意义的存储值。
@@ -464,10 +518,12 @@ export interface NaiPlan extends SizePair {
   naturalLanguage: boolean;
   /** 画幅锁;语义见 size.ts 的 OrientationLock。 */
   orientationLock: OrientationLock;
+  /** 出场角色策略:auto / char-only / user-only / pair / group。 */
+  castMode: CastMode;
 }
 
 /**
- * NAI 渠道:三个共享库(接入点 / 画师串 / vibe)+ 出图方案库 + 同时出图数。
+ * NAI 渠道:四个共享库(接入点 / 画师串 / 提示词 / vibe)+ 精准参考 + 出图方案库。
  *
  * 方案化之前的渠道级平铺字段(model、sampler、qualityTags、activeArtistId、vibe.enabled……)
  * 只在 normalizeNai 里读一次、折成第一套方案,之后不再存。
@@ -479,6 +535,8 @@ export interface NaiSettings {
    * 与画师串库的「允许为空」相反:没有地址就出不了图,它是必需品。
    */
   endpoints: NaiEndpoint[];
+  /** 用户提示词库(不含内置);可为空。 */
+  promptSets: NaiPromptSet[];
   /**
    * 画师串库。**允许为空**——画师串不给只是不加画风,是可选调味。
    * 这里只存**用户自己的**条目;官方推荐的内置条目在 backends/nai.ts 的
@@ -787,7 +845,7 @@ tag（JSON 的 tag 键）：danbooru 短 tag——英文小写、逗号分隔的
    出现在【角色固定外貌库】里的角色，直接照抄库中该角色的字段值写进 tag/nl，用词一字不改（库里写 long black hair 就写 long black hair，不要换成 black long hair 或自行加词）；未建档角色按角色参考/角色设定写，都没有才可少量补基础特征。
 
 4. 剧情事实（在场人物、动作、事件、关键道具）——**严格以正文为准，不得编造**。
-   不得加入正文未发生的人物、动作或情节；人数必须与正文一致。
+   不得加入正文未发生的人物、动作或情节；谁入画及人数严格遵循任务协议的出场角色策略，镜头外的人不计入人数、也不写入固定外貌。
 
 一句话：镜头、构图、光线、色调等**怎么拍**可以主动具体化；人物、动作、地形、地面材质、天气痕迹和环境状态等**画面里有什么**必须以正文与设定为准。具体不等于编造。
 
@@ -929,6 +987,7 @@ D. 时代与世界观（一次判断，全楼通用）
 
 E. 选段
    - 候选必须是一个可见瞬间，有明确主体、动作或视觉状态和场景。纯对话只有在伴随值得画的表情、肢体动作、人物关系或环境变化时才保留；只跳过没有视觉变化的对话、纯心理和过渡。
+   - 入画人物取舍严格遵循任务协议的出场角色策略，不以有无档案或是否有名字给候选加减分。
    - 按视觉明确度、剧情重要度、动作完整度、与其他候选的差异度排序，并遵守任务协议给出的最少～最多数量：下限大于 0 时从较次但仍可见的候选中补足；达到下限后只继续选择足够强且彼此明显不同的画面，不要用同一事件的相邻动作或不同镜头凑近上限。
    - 给每张入选图选定 P编号：让画面所需事实刚刚完整成立、且尚未切换到下一场景的位置。最后写出选定的 P 列表。
    - 数量在这里就要卡死：写出 P 列表之前先数一遍，多于上限就当场砍到上限再往下走。第二层只为最终入选的 P 写块，绝不允许先超额写完几块、再到第三层发现超限回头删——那几块是白写的，而且第三层只核对、不改决定。
@@ -938,10 +997,10 @@ E. 选段
 每张图各写一块，把下面每个槽位都写出取值。行文形态随你，但七个槽位一个都不能少——漏掉任何一个都会让最终 tag 缺一块。
 
 ■ P<编号>
-  人物：<人数 tag + 在场角色名；无人物画面写 no humans>
+  人物：<人数 tag + 本图入画角色名；只数取景框内完整可见的人，无人物画面写 no humans>
   核心动作：<谁的哪个身体部位接触了什么，先用中文点明接触点，再给英文 tag>
   景别：<close-up / upper body / medium shot / full body / wide shot 中只选一个，且必须完整容纳上面的接触点>
-  角色行（每个在场角色各一行）：<角色名>｜表情｜视线｜本镜头可见服装｜临时状态｜个人动作
+  角色行（每个本图完整入画的角色各一行）：<角色名>｜表情｜视线｜本镜头可见服装｜临时状态｜个人动作
   场景：<地点 + 画面里实际可见的关键道具>
   环境光：<光源 + 时间 + 色调>
   size：<portrait / landscape>
@@ -952,7 +1011,7 @@ E. 选段
    - 也不要在槽位里附上选择理由或对 danbooru 词表的检索过程（「looking ahead 不在标准列表」这类）——规范给了什么词，直接从里面挑一个填上。
    - 单一瞬间：一块只能是一次快门完整拍下的画面，不要把先后发生的多个动作、多个时间点或因果过程塞进同一块；剧情事实严格按正文，不编造人物、动作或人数。
    - 表情与视线填后端规范给出的标准 danbooru 词，不写中文感受也不自创词组（想写「温柔地笑」就填 smile）；只能从规范列出的词里挑，规范没列的词一律不许用，拿不准就填 expressionless / looking at another。两项都不得留空，面无表情也要主动填 expressionless。多人画面每人各填一份，落 tag 时各自绑定，不得合并或裸写——裸写的表情只会落到一个人身上，另一人变成默认木脸。
-   - 角色行是每个在场角色各一行，配角也要写全，不许只给主角写完整一行、配角用一句中文动作带过。每一行的表情与视线都必须各是一个独立的英文 danbooru 词：写成「看向另一侧、弯腰换鞋」这种中文短语等于这一行没有表情词，落 tag 时这个角色就会没有表情，被模型画成木脸。
+   - 角色行是每个本图完整入画的角色各一行，配角也要写全，不许只给主角写完整一行、配角用一句中文动作带过。每一行的表情与视线都必须各是一个独立的英文 danbooru 词：写成「看向另一侧、弯腰换鞋」这种中文短语等于这一行没有表情词，落 tag 时这个角色就会没有表情，被模型画成木脸。
    - 可见服装照 C 中该角色当前状态的视觉指纹逐件写全，只写本景别看得见的部件；镜头外不可见的部件可以省略，但省略不等于脱掉，后续重新可见且中间没有变化时必须恢复。槽位里不许退回 school uniform、dress、pantyhose 这种笼统孤立词——C 段定的是 navy school blazer 就写 navy school blazer，写笼统词等于让模型自己重新设计这套衣服，同一角色每张图都会换个款式。多人画面每人的服装各写各的，落 tag 时各自绑定：两人都穿校服但男女版型不同，裸写一个 school uniform 会让模型把裙子套到男生身上。
    - 场景和环境光：场景只写正文、上下文或世界设定能支持的事实，地形、地面材质、天气痕迹和环境状态都算事实，没依据就别写；环境光则相反，光源、时间和色调正文不会写，必须由你主动定，缺了画面就是平庸的大头照。
 
@@ -961,7 +1020,8 @@ E. 选段
 这一层只逐张核对下面几条，每点写一句结论即可。<thinking> 里禁止出现任何最终答案的草稿——不写完整 tag 串、不写完整 nl 句、更不要写出 JSON 对象或 "JSON:" 之类的标题。答案只在 </thinking> 之后出现一次，在思考里先写一遍等于把整份输出付两遍钱。核对完直接闭合 </thinking> 并输出 JSON：
    - 每张图的 tag 覆盖了它自己那一块的全部非 "-" 槽位，没有漏掉表情、视线或环境光；要求 nl 时与 tag 描述同一画面。
    - 每个剧情 tag 都能追溯到正文/设定；地形、地面、道路、天气和环境状态 tag 没依据就删除。
-   - 多人画面里服装、体型、物件、表情、视线和个人动作都已绑定到各自角色，没有散落的无主特征；每个在场角色的服装都在 tag 里实际出现了，没有谁的衣服只写在槽位里却没进 tag，也没有 school uniform、pantyhose 这类没主人的笼统孤立词；每个在场角色都各有一个绑定到自己的表情词和视线词，没有谁只有动作没有表情。
+   - 多人画面里服装、体型、物件、表情、视线和个人动作都已绑定到各自角色，没有散落的无主特征；每个入画角色的服装都在 tag 里实际出现了，没有谁的衣服只写在槽位里却没进 tag，也没有 school uniform、pantyhose 这类没主人的笼统孤立词；每个入画角色都各有一个绑定到自己的表情词和视线词，没有谁只有动作没有表情。
+   - 入画人物与人数严格遵循任务协议的出场角色策略，镜头外或仅局部出镜的人未计入人数、也未写入外貌。
    - 没有 pale skin、white skin、fair skin 这类白皙肤色词混进任何一张图（角色库字段里有也跳过不抄）：默认肤色已经够白，写了会白得发灰失真；角色真是晒黑/深肤色时用的 tan、dark skin 不在此列。
    - 这一层只核对、不改决定：发现问题就在落 tag 时直接改对，不要在思考里写出「超限，需精简」「让位」「改为」这类修订过程。张数在 E 段就已经定死，这里不该再变。
    - 每个同人角色的 tag 串里都有 B 段定下的 character name \\(copyright name\\) 身份 tag（人数/构图之后、普通外貌之前，括号已转义），原创角色没有被误加作品名。
@@ -1091,8 +1151,8 @@ D. 时代与世界观（一次判断，全楼通用）
 
 E. 选段
    - 候选必须是一个可见瞬间，有明确主体、动作或视觉状态和场景。纯对话只有在伴随值得画的表情、肢体动作、人物关系或环境变化时才保留；只跳过没有视觉变化的对话、纯心理和过渡。
-   - 优先选择突出玩家主角或主要角色的画面，看点是他们的表情、状态、行动与关系，不要求他们每张都同框；不以有无档案或是否有名字给候选加减分。
-   - 先确定本图要突出的主体与核心互动，再决定谁入镜。在不损失这些内容的前提下，优先不带无关在场者的构图；必要的无名互动对象照常保留，不为少一个人裁断核心动作。人群同样不因正文提到就必须入画，若人群本身承载核心互动则保留。
+   - 谁入画、谁留镜头外以及构图偏重，严格按任务协议的出场角色策略执行；不以有无档案或是否有名字给候选加减分。
+   - 先确定本图要突出的主体与核心互动，再按出场角色策略决定谁入镜；必要的无名互动对象照常保留，不为少一个人裁断核心动作。人群同样不因正文提到就必须入画，若人群本身承载核心互动则保留。
    - 按视觉明确度、剧情重要度、动作完整度、与其他候选的差异度排序，并遵守任务协议给出的最少～最多数量：下限大于 0 时从较次但仍可见的候选中补足；达到下限后只继续选择足够强且彼此明显不同的画面，不要用同一事件的相邻动作或不同镜头凑近上限。
    - 给每张入选图选定 P编号：让画面所需事实刚刚完整成立、且尚未切换到下一场景的位置。最后写出选定的 P 列表。
    - 数量在这里就要卡死：写出 P 列表之前先数一遍，多于上限就当场砍到上限再往下走。第二层只为最终入选的 P 写块，绝不允许先超额写完几块、再到第三层发现超限回头删——那几块是白写的，而且第三层只核对、不改决定。
@@ -1126,7 +1186,7 @@ V5 的一张图 = 一个 Base 块 + 每个本图可见的个体角色各一块�
    - **不要用邻接绑定**：把特征挂到别人的发色词后面（例如把 white dress 直接接在 green hair girl 后面）是单串 tag 后端的做法，V5 不用。这里每个角色有自己独立的一块，直接写 white dress 即可，归属由所在的块决定。
    - 已入画的个体每人各写一块，配角也要写全，不许只给主角写完整一块、配角用一句中文动作带过。表情与视线必须各是一个独立的英文 danbooru 词：写成「看向另一侧、弯腰换鞋」这种中文短语等于这一块没有表情词，落 JSON 时这个角色就会没有表情，被模型画成木脸。
    - 表情与视线填后端规范给出的标准 danbooru 词，不写中文感受也不自创词组（想写「温柔地笑」就填 smile）；只能从规范列出的词里挑，规范没列的词一律不许用，拿不准就填 expressionless / looking at another。两项都不得留空，面无表情也要主动填 expressionless。
-   - 若正文明确为显式 NSFW 场景：每个角色镜头中实际可见的性器官与身体部位写进他自己的角色块（落其 characters[].tag），多人共同参与的性行为与整体接触写进 Base 的核心互动，并按后端规范用 source# / target# / mutual# 标明谁施谁受；不得只用 nsfw、nude、sex 泛化词代替关键解剖信息，被完全遮住或画面外的部位不得写成可见。
+   - 若正文明确为显式 NSFW 场景：每个角色镜头中实际可见的性器官与身体部位写进他自己的角色块（落其 characters[].tag），多人共同参与的性行为与整体接触写进 Base 的核心互动；当施受双方都在 characters[] 时按后端规范用 source# / target# / mutual# 标明谁施谁受（单人或第一人称 POV 画面不写悬空的 source# / target#）；不得只用 nsfw、nude、sex 泛化词代替关键解剖信息，被完全遮住或画面外的部位不得写成可见。
    - 可见服装照 C 中该角色当前状态的视觉指纹逐件写全，只写本景别看得见的部件；镜头外不可见的部件可以省略，但省略不等于脱掉，后续重新可见且中间没有变化时必须恢复。槽位里不许退回 school uniform、dress、pantyhose 这种笼统孤立词——C 段定的是 navy school blazer 就写 navy school blazer，写笼统词等于让模型自己重新设计这套衣服，同一角色每张图都会换个款式。
    - 场景和环境光：场景只写正文、上下文或世界设定能支持的事实，地形、地面材质、天气痕迹和环境状态都算事实，没依据就别写；环境光则相反，光源、时间和色调正文不会写，必须由你主动定，缺了画面就是平庸的大头照。
 
@@ -1140,7 +1200,7 @@ V5 的一张图 = 一个 Base 块 + 每个本图可见的个体角色各一块�
    - 每个同人角色的身份 tag 都逐字照抄自档案 fandom 字段、在其 characters[].tag 的首位，没有放进 Base；同人角色的档案都带 fandom（本次建档或 field:"fandom" 补档），原创角色档案没有 fandom、没有被误加作品名。
    - 若本图是显式 NSFW 场景：可见解剖部位都在所属角色的 tag 里、多人共担的性行为与整体接触在 Base，没有只写泛化 NSFW 词；非显式场景本项直接跳过。
    - 每个在场角色都能三选一：指出【角色固定外貌库】中的同名条目、在 changes 中有 field:"new"、或标为【一次性】（不建档不写 changes，入画时才在他自己的角色块里补外貌）；世界书里有详细设定不能代替建档。每条 field:"new" 建档的 hair 都同时带发色和长度/发型、eyes 都带瞳色。【一次性】角色没有被写进 changes——写进去就是错的。永久变化的 P编号合法，临时状态没被误写进 changes。
-   - 画面保持 E 段选定的主体和核心互动，没有为了减人数破坏核心互动，也没有把无关在场者补进画面；缺档未成为放弃画面或裁掉必要参与者的理由。取景框内每个可见的个体都有自己的角色块，入画的人群留在 Base；镜头外的人不写入 tag{{#nl}}/nl{{/nl}}/characters，Base 人数只计取景框内可见的人。
+   - 画面遵守任务协议的出场角色策略并保持 E 段选定的主体和核心互动，没有为了减人数破坏核心互动，缺档未成为放弃画面或裁掉必要参与者的理由。取景框内每个完整可见的个体都有自己的角色块，入画的人群留在 Base；镜头外或仅局部出镜的人不写入 tag{{#nl}}/nl{{/nl}}/characters，Base 人数只计取景框内完整可见的人。
    - 张数在设定范围内；仅当下限为 0 且确实无可画时 images 才为空，且无论如何都保留应有的建档与 changes。`;
 
 /**
@@ -1170,10 +1230,10 @@ Character Prompt rules:
 2. First decide whether the named character is an original character or a fandom character. Treat a character as fandom only when the character card, lorebook, story, or an unambiguous well-known name reliably identifies an existing anime, game, novel, or other work. If the work is uncertain, do not guess; treat the character as original.
 3. For every fandom character, the model-recognized English Danbooru identity tag, formatted exactly as character name (copyright name), must be the first tag in that character's tag. The identity tag is stored in the fixed appearance library: when creating the entry (changes field:"new"), register it as the fields.fandom of that entry; when an existing entry lacks it and the character is fandom, add it via a changes item with field:"fandom"; then copy it verbatim every time. Do not escape the parentheses for NovelAI, do not translate the names literally, do not abbreviate the copyright, and do not put this per-character identity tag in Base. Original characters receive no copyright identity tag and no fandom field.
 4. For an explicit NSFW scene. Do not rely on vague tags such as nsfw, nude, or sex: name each actually visible, action-relevant anatomical feature or genital in the owning character's tag, such as breasts, nipples, penis, pussy, anus, or testicles. Do not claim fully covered or out-of-frame anatomy is visible.
-5. Put the shared sexual act and overall contact in Base. Use source# / target# / mutual# tags in Character Prompts when they clarify who acts, which body part is involved, and who or what receives the action. The tags must describe the exact visible contact rather than euphemize it.
-{{#nl}}6. nl uses English natural language for the same character's appearance, outfit, action, facing, interaction, visible anatomy, and approximate position. It may add relationship or spatial detail but must not conflict with tag.{{/nl}}{{^nl}}6. This output is tag-only: write no nl key anywhere, neither in Base nor in any Character Prompt. Everything rule 1 lists for a character — including facing, interaction, and necessary relative position — must be carried by that character's own tag; clarify who acts on whom with source# / target# / mutual# tags (rules 5 and 8).{{/nl}}
+5. Put the shared sexual act and overall contact in Base. Use source# / target# / mutual# tags in Character Prompts ONLY when both acting and receiving characters have Character Prompts in this frame, to clarify who acts, which body part is involved, and who or what receives the action. In solo or first-person POV frames (where the partner is off-screen with no Character Prompt), do NOT write dangling source# / target# tags — use standalone action tags instead. The tags must describe the exact visible contact rather than euphemize it.
+{{#nl}}6. nl uses English natural language for the same character's appearance, outfit, action, facing, interaction, visible anatomy, and approximate position. It may add relationship or spatial detail but must not conflict with tag.{{/nl}}{{^nl}}6. This output is tag-only: write no nl key anywhere, neither in Base nor in any Character Prompt. Everything rule 1 lists for a character — including facing, interaction, and necessary relative position — must be carried by that character's own tag; clarify who acts on whom with source# / target# / mutual# tags when both participants are in characters[] (rules 5 and 8).{{/nl}}
 7. For characters in the fixed appearance library, copy the library Tag fields into that character's tag, keeping the fandom identity tag (fields.fandom) first. Keep appearance wording verbatim, but convert the library sex count tag 1girl/1boy to girl/boy.{{#nl}} Library natural-language notes may inform that character's nl.{{/nl}} Tag fields remain canonical.
-8. For other multi-character interactions, use NovelAI source# / target# / mutual# tags when they clarify actor and target. Do not use ComfyUI's multi-person segmentation convention.
+8. For other multi-character interactions where both participants are in characters[], use NovelAI source# / target# / mutual# tags when they clarify actor and target. Do not use ComfyUI's multi-person segmentation convention.
 9. Character Prompts are keyed to the frame, not to the library. Do not create Character Prompts for characters absent from this image. A visible character who has no library profile still belongs in characters[]: when the story treats someone as a single identifiable person — an opponent, a shopkeeper, a passer-by carrying a child — give them their own Character Prompt even though they will never be registered. Use the term the story uses for them as the name (三年级队长, 店主), and complete their appearance once, for this image only. Such an entry is valid for this image alone: never report it in changes, never add it to the library, and never carry it into a later floor. Never invent a personal name for them — a made-up name is indistinguishable from a real profile when this image tag is later read back as context.
 10. People the story treats as a mass rather than as individuals — crowds, soldiers, onlooking students — receive no Character Prompt. Only include them when the chosen frame needs the crowd; then describe them in Base as a group. When unsure whether people already selected for the frame are individuals or a mass, leave them in Base. This is a placement rule for visible people, not a reason to add bystanders or crowds to the image.
 
@@ -1201,8 +1261,8 @@ The story text is prose, not a shot list. It will never state camera, lighting, 
 3. A character's fixed facts (sex, hair, eyes, body type, signature features) follow the given information exactly, with no invention. Copy library field values verbatim.
 
 4. Story facts (who is present, actions, events, key props) follow the story text exactly. Do not add people, actions, or plot the text does not contain.
-   Select framing to emphasize the player character or principal characters while preserving the chosen moment's action and relationships. Other people or crowds may remain off-screen if they add nothing to that focus. Keep an unnamed participant when needed to show the core interaction; a missing profile is never a reason to reject a moment or crop that participant out.
-   The Base character count is the number of people visible inside this frame, not the number of people present in the scene. People left off-screen receive no image tags{{#nl}}, natural-language descriptions,{{/nl}} or Character Prompts; do not restore them in Base just because the story says they are nearby.
+   Decide who appears in frame according to the cast strategy in the task contract while preserving the chosen moment's action and relationships. Keep an unnamed participant when needed to show the core interaction; a missing profile is never a reason to reject a moment or crop that participant out.
+   The Base character count is the number of people fully visible inside this frame, not the number of people present in the scene. People left off-screen (or shown only as a first-person POV edge hand/limb) receive no image tags{{#nl}}, natural-language descriptions,{{/nl}} or Character Prompts; do not restore them in Base just because the story says they are nearby.
 
 In one line: how it is shot may be made concrete by you; what is in the picture must come from the text and the settings. Specific is not the same as invented.
 
@@ -1230,7 +1290,8 @@ export interface AutoTagPrompts {
   jailbreak: string;
   /** 【已下线,无 UI 入口】NAI 4 系及以下的单串 tag 规范;回落 DEFAULT_NAI_SPEC。 */
   naiSpec: string;
-  /** NAI 规范(4.5/V5 的 Base Prompt + 原生 Character Prompts);设置页显示为「NAI 规范」。 */
+  /** 【已迁走,只留作迁移来源】NAI 规范已搬进提示词库(nai.promptSets),出图不再读这里。
+   *  老用户改过的内容在首次升级时折成「我的 NAI 提示词」(见 foldLegacyNaiPromptSets)。 */
   naiV5Spec: string;
   /** 【已迁走,只留作迁移来源】ComfyUI 规范已搬进提示词库(comfyui.promptSets),出图不再读这里。
    *  老用户改过的内容在首次升级时折成「我的插画提示词」(见 foldLegacyPromptSets)。 */
@@ -1239,8 +1300,7 @@ export interface AutoTagPrompts {
   comfyThinking: string;
   /** 【已下线,无 UI 入口】NAI 4 系及以下的思考清单;回落 DEFAULT_NAI_THINKING。 */
   naiThinking: string;
-  /** NAI 思维链(4.5/V5);留空回落内置默认(DEFAULT_NAI_V5_THINKING)。
-   *  槽位块是 Base + 每角色块,与 comfy 那份的单串形态不同,不可互换。 */
+  /** 【已迁走,只留作迁移来源】同 naiV5Spec。 */
   naiV5Thinking: string;
 }
 
@@ -1430,19 +1490,44 @@ E. 自查
    - pages 按剧情先后排列。`;
 
 export const BUILTIN_COMFY_ILLUST_ID = 'builtin_illust';
+export const BUILTIN_COMFY_CINEMATIC_ID = 'builtin_illust_cinematic';
+export const BUILTIN_COMFY_NSFW_ID = 'builtin_illust_nsfw';
 export const BUILTIN_COMFY_COMIC_ID = 'builtin_comic';
+
+/** 各内置提示词的一句话定位说明(面板库列表与下拉提示共用)。 */
+export const BUILTIN_PROMPT_HINTS: Readonly<Record<string, string>> = {
+  [BUILTIN_COMFY_ILLUST_ID]: '稳健通用 · 偏忠实记录与常规构图',
+  [BUILTIN_COMFY_CINEMATIC_ID]: '强镜头感 · 仰俯/斜角/纵深层次与戏剧光影',
+  [BUILTIN_COMFY_NSFW_ID]: '情欲特化 · 半褪衣物/生理反应/体位聚焦与反委婉化',
+  [BUILTIN_COMFY_COMIC_ID]: 'MOSS 漫画 · 整楼精选分页与多格分镜',
+};
 
 /**
  * 内置提示词:不入库、只读,按 id 解析(同 BUILTIN_NAI_ARTISTS 的口径)。
  * 不入库是为了随插件版本更新——存进设置的副本会把旧版文本永远冻住。
+ * 插画提供三套(标准默认 / 电影镜头 / 涩图特化),漫画提供一套。
  */
 export const BUILTIN_COMFY_PROMPT_SETS: readonly ComfyPromptSet[] = [
   {
     id: BUILTIN_COMFY_ILLUST_ID,
-    name: '插画(内置)',
+    name: '标准插画(内置)',
     kind: 'illustration',
     spec: DEFAULT_COMFY_SPEC,
     thinking: DEFAULT_COMFY_THINKING,
+  },
+  {
+    id: BUILTIN_COMFY_CINEMATIC_ID,
+    name: '电影镜头(内置)',
+    kind: 'illustration',
+    spec: COMFY_CINEMATIC_SPEC,
+    thinking: COMFY_CINEMATIC_THINKING,
+  },
+  {
+    id: BUILTIN_COMFY_NSFW_ID,
+    name: '涩图特化(内置)',
+    kind: 'illustration',
+    spec: COMFY_NSFW_SPEC,
+    thinking: COMFY_NSFW_THINKING,
   },
   {
     id: BUILTIN_COMFY_COMIC_ID,
@@ -1457,8 +1542,12 @@ export function isBuiltinComfyPromptSet(id: string): boolean {
   return BUILTIN_COMFY_PROMPT_SETS.some(p => p.id === id);
 }
 
-/** 某类型的内置提示词(两类各恰好一套)。 */
-export function builtinComfyPromptSet(kind: ComfyKind): ComfyPromptSet {
+/** 某类型的内置提示词(给定 baseId 且同类型时精准返回对应内置,否则回落该类型第一套默认内置)。 */
+export function builtinComfyPromptSet(kind: ComfyKind, baseId?: string): ComfyPromptSet {
+  if (baseId) {
+    const hit = BUILTIN_COMFY_PROMPT_SETS.find(p => p.id === baseId && p.kind === kind);
+    if (hit) return hit;
+  }
   return BUILTIN_COMFY_PROMPT_SETS.find(p => p.kind === kind) ?? BUILTIN_COMFY_PROMPT_SETS[0];
 }
 
@@ -1475,11 +1564,18 @@ export function newComfyServer(name = DEFAULT_SERVER_NAME, url = ''): ComfyServe
 
 let promptSetSeq = 0;
 
-/** 新建一套提示词,内容预填同类型内置文本——空白起步没人会写,照着改才是常态。 */
-export function newComfyPromptSet(kind: ComfyKind, name: string): ComfyPromptSet {
+/** 新建一套提示词,内容预填对应内置文本——空白起步没人会写,照着改才是常态。 */
+export function newComfyPromptSet(kind: ComfyKind, name: string, baseId?: string): ComfyPromptSet {
   promptSetSeq += 1;
-  const builtin = builtinComfyPromptSet(kind);
-  return { id: `ps_${Date.now()}_${promptSetSeq}`, name, kind, spec: builtin.spec, thinking: builtin.thinking };
+  const builtin = builtinComfyPromptSet(kind, baseId);
+  return {
+    id: `ps_${Date.now()}_${promptSetSeq}`,
+    name,
+    kind,
+    spec: builtin.spec,
+    thinking: builtin.thinking,
+    ...(builtin.id !== builtinComfyPromptSet(kind).id ? { baseId: builtin.id } : {}),
+  };
 }
 
 /** 新建一条空方案(id 生成口径同 newChannel)。serverId 缺省为空,解析时回落第一台。 */
@@ -1498,6 +1594,7 @@ export function newComfyWorkflow(name = DEFAULT_WORKFLOW_NAME, serverId = ''): C
     portraitSize: DEFAULT_PORTRAIT_SIZE,
     landscapeSize: DEFAULT_LANDSCAPE_SIZE,
     orientationLock: 'auto',
+    castMode: 'auto',
   };
 }
 
@@ -1546,13 +1643,81 @@ export function newNaiEndpoint(name = '新接入点'): NaiEndpoint {
   return { id: `nep_${Date.now()}_${naiEpSeq}`, name, url: '', key: '', concurrency: NAI_CONCURRENCY_DEFAULT };
 }
 
+export const BUILTIN_NAI_PROMPT_ID = 'builtin_nai';
+export const BUILTIN_NAI_CINEMATIC_ID = 'builtin_nai_cinematic';
+export const BUILTIN_NAI_NSFW_ID = 'builtin_nai_nsfw';
+
+/** NAI 内置提示词的一句话定位说明(面板库列表与方案弹窗共用)。 */
+export const BUILTIN_NAI_PROMPT_HINTS: Readonly<Record<string, string>> = {
+  [BUILTIN_NAI_PROMPT_ID]: '稳健通用 · 偏忠实记录与常规构图',
+  [BUILTIN_NAI_CINEMATIC_ID]: '强镜头感 · 仰俯/斜角/纵深层次与戏剧光影',
+  [BUILTIN_NAI_NSFW_ID]: '情欲特化 · 半褪衣物/生理反应/体位聚焦与反委婉化',
+};
+
+/**
+ * NAI 内置提示词:不入库、只读,按 id 解析(与 BUILTIN_COMFY_PROMPT_SETS / BUILTIN_NAI_ARTISTS 同口径)。
+ * 不入库是为了随插件版本更新——存进设置的副本会把旧版文本永远冻住。
+ * 提供三套:标准默认(保留原版供对照)/ 电影镜头 / 涩图特化。
+ */
+export const BUILTIN_NAI_PROMPT_SETS: readonly NaiPromptSet[] = [
+  {
+    id: BUILTIN_NAI_PROMPT_ID,
+    name: '标准插画(内置)',
+    spec: DEFAULT_NAI_V5_SPEC,
+    thinking: DEFAULT_NAI_V5_THINKING,
+  },
+  {
+    id: BUILTIN_NAI_CINEMATIC_ID,
+    name: '电影镜头(内置)',
+    spec: NAI_CINEMATIC_SPEC,
+    thinking: NAI_CINEMATIC_THINKING,
+  },
+  {
+    id: BUILTIN_NAI_NSFW_ID,
+    name: '涩图特化(内置)',
+    spec: NAI_NSFW_SPEC,
+    thinking: NAI_NSFW_THINKING,
+  },
+];
+
+/** 兼容别称:指向标准默认内置条(首项)。 */
+export const BUILTIN_NAI_PROMPT_SET: NaiPromptSet = BUILTIN_NAI_PROMPT_SETS[0];
+
+export function isBuiltinNaiPromptSet(id: string): boolean {
+  return BUILTIN_NAI_PROMPT_SETS.some(p => p.id === id);
+}
+
+/** 按 baseId 查找对应的 NAI 内置提示词;缺省或悬空回落标准默认内置。 */
+export function builtinNaiPromptSet(baseId?: string): NaiPromptSet {
+  if (baseId) {
+    const hit = BUILTIN_NAI_PROMPT_SETS.find(p => p.id === baseId);
+    if (hit) return hit;
+  }
+  return BUILTIN_NAI_PROMPT_SET;
+}
+
+let naiPromptSetSeq = 0;
+
+/** 新建一套 NAI 提示词,内容预填对应内置文本——空白起步没人会写,照着改才是常态。 */
+export function newNaiPromptSet(name = '我的 NAI 提示词', baseId?: string): NaiPromptSet {
+  naiPromptSetSeq += 1;
+  const builtin = builtinNaiPromptSet(baseId);
+  return {
+    id: `nps_${Date.now()}_${naiPromptSetSeq}`,
+    name,
+    spec: builtin.spec,
+    thinking: builtin.thinking,
+    ...(builtin.id !== BUILTIN_NAI_PROMPT_ID ? { baseId: builtin.id } : {}),
+  };
+}
+
 /** 新方案的默认名(迁移与建库都用它)。 */
 const DEFAULT_NAI_PLAN_NAME = '默认方案';
 
 let naiPlanSeq = 0;
 
 /**
- * 新建一套方案:官方接入点 + V5 + 不用画师串 + 正/负面词跟随官方 + 官方前端的采样默认。
+ * 新建一套方案:官方接入点 + 内置提示词 + V5 + 不用画师串 + 正/负面词跟随官方 + 官方前端的采样默认。
  * 只是出厂值;面板「新建」会在此基础上带上当前方案的接入点(见 NaiPanel)。
  */
 export function newNaiPlan(name = DEFAULT_NAI_PLAN_NAME): NaiPlan {
@@ -1561,6 +1726,7 @@ export function newNaiPlan(name = DEFAULT_NAI_PLAN_NAME): NaiPlan {
     id: `nplan_${Date.now()}_${naiPlanSeq}`,
     name,
     endpointId: OFFICIAL_NAI_ENDPOINT_ID,
+    promptSetId: BUILTIN_NAI_PROMPT_ID,
     model: 'nai-diffusion-5-full',
     artistId: '',
     qualityTags: '',
@@ -1577,6 +1743,7 @@ export function newNaiPlan(name = DEFAULT_NAI_PLAN_NAME): NaiPlan {
     usePreciseRefs: true,
     naturalLanguage: true,
     orientationLock: 'auto',
+    castMode: 'auto',
     portraitSize: DEFAULT_PORTRAIT_SIZE,
     landscapeSize: DEFAULT_LANDSCAPE_SIZE,
   };
@@ -1589,6 +1756,7 @@ function naiDefaults(): NaiSettings {
   return {
     // 新装即带内置官方那条:地址是必需品,空列表会让「测试连接」无处可点
     endpoints: [officialNaiEndpoint()],
+    promptSets: [],
     // 用户库为空:库里只有用户自己建的条目,官方推荐的那条是内置只读条目
     // (BUILTIN_NAI_ARTISTS),不进 settings。
     artistPresets: [],
@@ -1731,6 +1899,19 @@ export function activeOrientationLock(): OrientationLock {
 }
 
 /**
+ * 当前出图后端的出场角色策略:NAI 取当前方案,ComfyUI 插画取当前方案(漫画恒为 auto),其余后端 auto。
+ * 同样刻意只读不写(可能在 computed 里调用)。
+ */
+export function activeCastMode(): CastMode {
+  if (settings.defaultBackend === 'nai') return activeNaiPlan().castMode;
+  if (settings.defaultBackend === 'comfyui') {
+    const preset = activeComfyPreset();
+    return preset.kind === 'comic' ? 'auto' : preset.castMode;
+  }
+  return 'auto';
+}
+
+/**
  * 方案引用的服务器;悬空时回落第一台(normalize 已修过,这里兜「UI 运行中改坏」的时序)。
  * 同样刻意只读不写(在 computed 里被调用)。
  */
@@ -1807,12 +1988,24 @@ export function naiEndpointFor(plan: NaiPlan): NaiEndpoint {
   return list.find(e => e.id === plan.endpointId) ?? list[0] ?? officialNaiEndpoint();
 }
 
-/** 当前方案的画师串 / 接入点。 */
+/** 方案引用的提示词:用户库 ∪ 内置;悬空时回落标准默认内置(同 comfyPromptSetFor 口径)。 */
+export function naiPromptSetFor(plan: NaiPlan): NaiPromptSet {
+  return (
+    settings.nai.promptSets.find(p => p.id === plan.promptSetId) ??
+    BUILTIN_NAI_PROMPT_SETS.find(p => p.id === plan.promptSetId) ??
+    BUILTIN_NAI_PROMPT_SET
+  );
+}
+
+/** 当前方案的画师串 / 接入点 / 提示词。 */
 export function activeNaiArtist(): NaiArtistPreset | null {
   return naiArtistFor(activeNaiPlan());
 }
 export function activeNaiEndpoint(): NaiEndpoint {
   return naiEndpointFor(activeNaiPlan());
+}
+export function activeNaiPromptSet(): NaiPromptSet {
+  return naiPromptSetFor(activeNaiPlan());
 }
 
 /**
@@ -1922,6 +2115,7 @@ function normalizeWorkflowPreset(raw: unknown, seq: number): ComfyWorkflowPreset
     portraitSize: size(o.portraitSize, DEFAULT_PORTRAIT_SIZE),
     landscapeSize: size(o.landscapeSize, DEFAULT_LANDSCAPE_SIZE),
     orientationLock: normalizeOrientationLock(o.orientationLock),
+    castMode: normalizeCastMode(o.castMode),
   };
 }
 
@@ -1957,14 +2151,20 @@ function normalizeServer(raw: unknown, seq: number): ComfyServer {
 
 function normalizePromptSet(raw: unknown, seq: number): ComfyPromptSet {
   const o = (raw ?? {}) as Partial<ComfyPromptSet>;
+  const kind: ComfyKind = o.kind === 'comic' ? 'comic' : 'illustration';
   // 占了内置 id 的条目换个 id:否则解析时用户库先命中,内置那份就被它顶掉了
   const validId = typeof o.id === 'string' && o.id && !isBuiltinComfyPromptSet(o.id);
+  const baseId =
+    typeof o.baseId === 'string' && BUILTIN_COMFY_PROMPT_SETS.some(p => p.id === o.baseId && p.kind === kind)
+      ? o.baseId
+      : undefined;
   return {
     id: validId ? (o.id as string) : `ps_${Date.now()}_${seq}`,
     name: typeof o.name === 'string' ? o.name : '',
-    kind: o.kind === 'comic' ? 'comic' : 'illustration',
+    kind,
     spec: typeof o.spec === 'string' ? o.spec : '',
     thinking: typeof o.thinking === 'string' ? o.thinking : '',
+    ...(baseId ? { baseId } : {}),
   };
 }
 
@@ -2313,11 +2513,41 @@ function normalizeNaiModel(value: unknown, def: NaiModel): NaiModel {
  * 有效性在 normalizeNai 收尾统一修——那里才看得到三个库。
  * 老渠道级平铺对象也走这里(字段同名),迁移只需先把 activeXxxId 换成方案的键名。
  */
+function normalizeNaiPromptSet(raw: unknown, seq: number): NaiPromptSet {
+  const o = (raw ?? {}) as Partial<NaiPromptSet>;
+  // 占了内置 id 的条目换个 id:否则解析时用户库先命中,内置那份就被它顶掉了
+  const validId = typeof o.id === 'string' && o.id && !isBuiltinNaiPromptSet(o.id);
+  const baseId =
+    typeof o.baseId === 'string' && isBuiltinNaiPromptSet(o.baseId) ? o.baseId : undefined;
+  return {
+    id: validId ? (o.id as string) : `nps_${Date.now()}_${seq}`,
+    name: typeof o.name === 'string' ? o.name : '',
+    spec: typeof o.spec === 'string' ? o.spec : '',
+    thinking: typeof o.thinking === 'string' ? o.thinking : '',
+    ...(baseId ? { baseId } : {}),
+  };
+}
+
+/**
+ * 存量迁移:NAI 规范/思维链原是设置页里的全局两格(autoTag.prompts.naiV5Spec/naiV5Thinking)。
+ * 改过任一格 → 折成一套「我的 NAI 提示词」并让全部方案引用它;没改过的那一格留空串
+ * (= 回落内置、随版本更新,与面板保存口径一致;编辑弹窗打开时展开成内置全文,所见即生效)。
+ * 两格都没改过 → 不建,方案直接引用内置——用户继续享受内置文本随版本更新。
+ */
+function foldLegacyNaiPromptSets(legacy: { spec: unknown; thinking: unknown }): NaiPromptSet[] {
+  const spec = typeof legacy.spec === 'string' ? legacy.spec : '';
+  const thinking = typeof legacy.thinking === 'string' ? legacy.thinking : '';
+  if (!spec.trim() && !thinking.trim()) return [];
+  const set = newNaiPromptSet('我的 NAI 提示词');
+  return [{ ...set, spec: spec.trim() ? spec : '', thinking: thinking.trim() ? thinking : '' }];
+}
+
 function normalizeNaiPlanFields(o: LegacyNaiRaw, base: NaiPlan): NaiPlan {
   const model = normalizeNaiModel(o.model, base.model);
   return {
     ...base,
     endpointId: typeof o.endpointId === 'string' ? o.endpointId : '',
+    promptSetId: typeof o.promptSetId === 'string' ? o.promptSetId : '',
     model,
     artistId: typeof o.artistId === 'string' ? o.artistId : '',
     // 空串是有意义的存储值(= 跟随模型官方词),故不能用 `&& o.x` 那种把 '' 吞掉的守卫
@@ -2338,9 +2568,10 @@ function normalizeNaiPlanFields(o: LegacyNaiRaw, base: NaiPlan): NaiPlan {
       ? Array.from(new Set(o.vibeIds.filter((id): id is string => typeof id === 'string' && !!id)))
       : [],
     usePreciseRefs: typeof o.usePreciseRefs === 'boolean' ? o.usePreciseRefs : base.usePreciseRefs,
-    // 老配置缺这两个字段:回落默认 = 开着自然语言、不锁方向,即改动前的行为
+    // 老配置缺这几个字段:回落默认 = 开着自然语言、不锁方向、自动出场,即改动前的行为
     naturalLanguage: typeof o.naturalLanguage === 'boolean' ? o.naturalLanguage : base.naturalLanguage,
     orientationLock: normalizeOrientationLock(o.orientationLock),
+    castMode: normalizeCastMode(o.castMode),
     // 老 resolution 单格 → 横竖两格的迁移也在这里(见 migrateSize)
     portraitSize: migrateSize(o, base, 'portrait'),
     landscapeSize: migrateSize(o, base, 'landscape'),
@@ -2383,7 +2614,11 @@ function foldLegacyNaiPlan(
   };
 }
 
-function normalizeNai(raw: unknown, def: NaiSettings): NaiSettings {
+function normalizeNai(
+  raw: unknown,
+  def: NaiSettings,
+  legacyPrompts: { spec: unknown; thinking: unknown } = { spec: '', thinking: '' },
+): NaiSettings {
   const o = (raw ?? {}) as LegacyNaiRaw;
 
   // 画师串库:允许为空,故没有「恒非空」兜底(与方案库、接入点刻意不同)
@@ -2392,6 +2627,13 @@ function normalizeNai(raw: unknown, def: NaiSettings): NaiSettings {
     : def.artistPresets;
   // 接入点:存量 url/key 收成第一条;恒非空且必含官方条(见 migrateNaiEndpoints)
   const endpoints = migrateNaiEndpoints(o);
+
+  // 提示词库:字段缺失 = 还没迁移过(空数组是合法状态,不能当缺失再迁一次)
+  const migratingPrompts = !Array.isArray(o.promptSets);
+  const promptSets = migratingPrompts
+    ? foldLegacyNaiPromptSets(legacyPrompts)
+    : (o.promptSets as unknown[]).map(normalizeNaiPromptSet);
+  const legacyPromptSet = migratingPrompts ? promptSets[0] : undefined;
 
   // vibe 清洗时顺手记下老数据的 enabled(只有方案化迁移用得上)
   const rawVibes: unknown[] = Array.isArray(o.vibes) ? o.vibes : [];
@@ -2421,10 +2663,18 @@ function normalizeNai(raw: unknown, def: NaiSettings): NaiSettings {
 
   // 引用修复。接入点悬空回落第一条——地址是必需品,清空就出不了图了;
   // 画师串悬空则清成空串(= 不使用):回落会给用户静默换一套画风,而下拉显示的
-  // 也正是那一条(看起来就是自己设的),几乎无法排查。
+  // 也正是那一条(看起来就是自己设的),几乎无法排查;
+  // 提示词悬空回落内置(同 ComfyUI 口径)。
   const vibeIdSet = new Set(vibes.map(v => v.id));
   for (const plan of plans) {
     if (!endpoints.some(e => e.id === plan.endpointId)) plan.endpointId = endpoints[0].id;
+    if (legacyPromptSet) plan.promptSetId = legacyPromptSet.id;
+    if (
+      !isBuiltinNaiPromptSet(plan.promptSetId) &&
+      !promptSets.some(p => p.id === plan.promptSetId)
+    ) {
+      plan.promptSetId = BUILTIN_NAI_PROMPT_ID;
+    }
     if (
       plan.artistId &&
       !artistPresets.some(a => a.id === plan.artistId) &&
@@ -2442,6 +2692,7 @@ function normalizeNai(raw: unknown, def: NaiSettings): NaiSettings {
 
   return {
     endpoints,
+    promptSets,
     artistPresets,
     vibes,
     preciseRefs,
@@ -2541,7 +2792,13 @@ function normalize(raw: unknown): ImageSettings {
       | undefined;
     return { spec: rp?.comfySpec, thinking: typeof rp?.comfyThinking === 'string' ? rp.comfyThinking : rp?.thinking };
   })());
-  merged.nai = normalizeNai(r.nai, d.nai);
+  merged.nai = normalizeNai(r.nai, d.nai, (() => {
+    // 迁移来源:设置页旧的全局 NAI 规范/思维链(naiV5Spec / naiV5Thinking)
+    const rp = ((r.autoTag ?? {}) as Partial<AutoTagSettings>).prompts as
+      | Partial<AutoTagPrompts>
+      | undefined;
+    return { spec: rp?.naiV5Spec, thinking: rp?.naiV5Thinking };
+  })());
   // 副 API 渠道:逐个补全字段并校验类型
   merged.channels = (Array.isArray(r.channels) ? r.channels : []).map(normalizeChannel);
   // 任务指派:嵌套对象,逐字段兜底。

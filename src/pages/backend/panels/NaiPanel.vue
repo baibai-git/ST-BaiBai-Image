@@ -64,12 +64,21 @@ import { getContext } from '@/st/context';
 import { ui } from '@/state/ui';
 import {
   activeNaiPlan,
+  BUILTIN_NAI_PROMPT_HINTS,
+  BUILTIN_NAI_PROMPT_ID,
+  BUILTIN_NAI_PROMPT_SETS,
+  builtinNaiPromptSet,
+  CAST_MODES,
   effectiveNai,
+  isBuiltinNaiPromptSet,
   isOfficialNaiEndpoint,
   naiArtistFor,
   naiEndpointFor,
+  naiPromptSetFor,
   newNaiEndpoint,
   newNaiPlan,
+  newNaiPromptSet,
+  normalizeCastMode,
   NAI_CONCURRENCY_MAX,
   NAI_MODELS,
   NAI_OFFICIAL_URL,
@@ -77,9 +86,10 @@ import {
   settings,
   type NaiEndpoint,
   type NaiPlan,
+  type NaiPromptSet,
   type NaiVibe,
 } from '@/state/settings';
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 
 /** 本渠道是否为当前出图渠道;「用 NovelAI 出图」按钮与设置页选择器、页签徽标同属一个开关。 */
 const inUse = computed(() => settings.defaultBackend === 'nai');
@@ -94,10 +104,10 @@ function modelLabel(model: string): string {
 }
 
 /**
- * 方案与接入点共用一个删除确认框(同 ComfyUIPanel):同一时刻只会有一个待删对象。
+ * 方案、提示词与接入点共用一个删除确认框(同 ComfyUIPanel):同一时刻只会有一个待删对象。
  * 存 id 而非对象引用——确认前库可能被别处改动,删时按 id 现查。
  */
-type DeleteTarget = { type: 'plan' | 'endpoint'; id: string; name: string };
+type DeleteTarget = { type: 'plan' | 'prompt' | 'endpoint'; id: string; name: string };
 const pendingDelete = ref<DeleteTarget | null>(null);
 const deleteOpen = computed({
   get: () => !!pendingDelete.value,
@@ -107,6 +117,7 @@ const deleteOpen = computed({
 });
 const DELETE_TITLES: Record<DeleteTarget['type'], string> = {
   plan: '删除出图方案',
+  prompt: '删除提示词',
   endpoint: '删除接入点',
 };
 
@@ -115,6 +126,7 @@ function confirmDelete() {
   pendingDelete.value = null;
   if (!target) return;
   if (target.type === 'plan') removePlan(target.id);
+  else if (target.type === 'prompt') removePromptSet(target.id);
   else removeEndpoint(target.id);
 }
 
@@ -125,6 +137,9 @@ function planNames(plans: NaiPlan[]): string {
 /** 按**解析后**的引用统计:悬空引用回落到谁,就算谁在用(与出图实际取值同口径)。 */
 function plansUsingEndpoint(id: string): NaiPlan[] {
   return settings.nai.plans.filter(p => naiEndpointFor(p).id === id);
+}
+function plansUsingPromptSet(id: string): NaiPlan[] {
+  return settings.nai.plans.filter(p => naiPromptSetFor(p).id === id);
 }
 
 /* ============ 出图方案 ============ */
@@ -163,10 +178,12 @@ function closePlan() {
 
 /** 新建/复制都直接打开它的编辑窗,但不抢「当前」:一套还没配好的方案顶上去只会出不了图。 */
 function addPlan() {
-  // 新方案沿用当前方案的接入点:多数人只有一个站,省得每次新建都再选一遍
+  // 新方案沿用当前方案的接入点、提示词与出场策略:多数人共用一套,省得每次新建都再选一遍
   const created: NaiPlan = {
     ...newNaiPlan(`方案 ${settings.nai.plans.length + 1}`),
     endpointId: naiEndpointFor(active.value).id,
+    promptSetId: naiPromptSetFor(active.value).id,
+    castMode: active.value.castMode,
   };
   settings.nai.plans.push(created);
   openPlan(created);
@@ -231,6 +248,245 @@ const planEndpointId = computed<string>({
     plan.value.endpointId = id;
   },
 });
+
+/** 全部 NAI 提示词(内置在前),库列表与方案下拉同一顺序。 */
+const promptLibrary = computed<NaiPromptSet[]>(() => [
+  ...BUILTIN_NAI_PROMPT_SETS,
+  ...settings.nai.promptSets,
+]);
+
+const promptOptions = computed(() =>
+  promptLibrary.value.map(p => ({ value: p.id, label: p.name || '未命名提示词' })),
+);
+
+const planPromptSetId = computed<string>({
+  get: () => naiPromptSetFor(plan.value).id,
+  set: id => {
+    plan.value.promptSetId = id;
+  },
+});
+
+const planPromptSetHint = computed(() => {
+  const set = naiPromptSetFor(plan.value);
+  return BUILTIN_NAI_PROMPT_HINTS[set.id] ?? (set.baseId ? `自定义（基于${builtinNaiPromptSet(set.baseId).name.replace(/\(内置\)$/, '')}）` : '自定义提示词');
+});
+
+const castModeOptions = CAST_MODES.map(m => ({ value: m.value, label: m.label }));
+const planCastMode = computed<string>({
+  get: () => plan.value.castMode,
+  set: v => {
+    plan.value.castMode = normalizeCastMode(v);
+  },
+});
+const planCastModeDesc = computed(
+  () => CAST_MODES.find(m => m.value === plan.value.castMode)?.desc ?? '',
+);
+
+/* ============ 提示词库(与 ComfyUIPanel 同构) ============ */
+
+type PromptTab = 'spec' | 'thinking';
+
+const PROMPT_TABS: { value: PromptTab; label: string }[] = [
+  { value: 'spec', label: '书写规范' },
+  { value: 'thinking', label: '思维链' },
+];
+
+// 与 ComfyUIPanel / autoTag/prompt.ts expandNlSections 同一组自然语言条件段宏
+const NL_SECTION_MACROS = [
+  { token: '{{#nl}}', desc: '条件段开头：到 {{/nl}} 为止的内容只在开启「生成自然语言」时保留。' },
+  { token: '{{^nl}}', desc: '条件段开头：到 {{/nl}} 为止的内容只在关闭「生成自然语言」时保留。' },
+  { token: '{{/nl}}', desc: '条件段结尾，与 {{#nl}} 或 {{^nl}} 配对使用；不支持嵌套。' },
+];
+
+interface PromptEditing {
+  id: string;
+  /** 关联的内置基线 id(用于空串回落、恢复内置、以及与基线相同时存空串)。 */
+  baseId: string;
+  /** 内置:只读,只能复制成自己的。 */
+  readonly: boolean;
+  /** 新建/复制:点「完成」才入库,取消即什么都没发生。 */
+  isNew: boolean;
+  /** 从方案行点进来时记下方案 id:在那里把内置复制成自己的,保存即让该方案改用它。 */
+  planId: string;
+}
+
+const editingPrompt = ref<PromptEditing | null>(null);
+const promptDraft = reactive({ name: '', spec: '', thinking: '' });
+const promptTab = ref<PromptTab>('spec');
+const promptArea = ref<InstanceType<typeof BbiTextarea> | null>(null);
+
+const promptText = computed<string>({
+  get: () => promptDraft[promptTab.value],
+  set: v => {
+    promptDraft[promptTab.value] = v;
+  },
+});
+
+/** 库列表第二行:定位说明 + 谁在用它(改共享提示词前一眼能看到用途与波及面)。 */
+function promptSetMeta(set: NaiPromptSet): string {
+  const users = plansUsingPromptSet(set.id);
+  const usage = users.length ? `${planNames(users)}在用` : '';
+  if (isBuiltinNaiPromptSet(set.id)) {
+    const hint = BUILTIN_NAI_PROMPT_HINTS[set.id];
+    const parts = [hint, usage || '只读,随插件更新'].filter(Boolean);
+    return parts.join(' · ');
+  }
+  return usage || '暂无方案使用';
+}
+
+function uniquePromptSetName(base: string): string {
+  const names = new Set(settings.nai.promptSets.map(p => p.name));
+  if (!names.has(base)) return base;
+  let i = 2;
+  while (names.has(`${base} ${i}`)) i += 1;
+  return `${base} ${i}`;
+}
+
+/** 推导出某套提示词对应的内置基线 id(内置条即自身,用户条取 baseId,否则标准默认)。 */
+function promptBaseId(source: NaiPromptSet | null): string {
+  if (!source) return BUILTIN_NAI_PROMPT_ID;
+  if (isBuiltinNaiPromptSet(source.id)) return source.id;
+  return builtinNaiPromptSet(source.baseId).id;
+}
+
+/** 空串 = 回落对应内置:草稿载入时展开成对应内置原文,方便直接在其上改。 */
+function loadPromptDraft(source: NaiPromptSet, name: string, baseId: string) {
+  const base = builtinNaiPromptSet(baseId);
+  promptDraft.name = name;
+  promptDraft.spec = source.spec.trim() || base.spec;
+  promptDraft.thinking = source.thinking.trim() || base.thinking;
+  promptTab.value = 'spec';
+}
+
+function openPromptSet(set: NaiPromptSet, planId = '') {
+  const baseId = promptBaseId(set);
+  editingPrompt.value = {
+    id: set.id,
+    baseId,
+    readonly: isBuiltinNaiPromptSet(set.id),
+    isNew: false,
+    planId,
+  };
+  loadPromptDraft(set, set.name, baseId);
+}
+
+function openPlanPromptSet() {
+  openPromptSet(naiPromptSetFor(plan.value), plan.value.id);
+}
+
+/** 新建与复制都走「先开草稿、完成才入库」;来源为空即新建(预填标准内置)。 */
+function startNewPromptSet(source: NaiPromptSet | null = null, planId = '') {
+  const baseId = promptBaseId(source);
+  const rawName = source
+    ? isBuiltinNaiPromptSet(source.id)
+      ? `${source.name.replace(/\(内置\)$/, '')} 自定义`
+      : `${source.name} 副本`
+    : '我的 NAI 提示词';
+  const set = newNaiPromptSet(uniquePromptSetName(rawName), baseId);
+  editingPrompt.value = { id: set.id, baseId, readonly: false, isNew: true, planId };
+  loadPromptDraft(source ?? set, set.name, baseId);
+}
+
+/** 内置弹窗里的「复制为自定义」:原地转成新建草稿,保留当前这套内置的原文与 baseId,方案关联一并带过去。 */
+function forkBuiltinInEditor() {
+  const e = editingPrompt.value;
+  if (!e) return;
+  startNewPromptSet(builtinNaiPromptSet(e.baseId), e.planId);
+}
+
+function closePromptSet() {
+  editingPrompt.value = null;
+}
+
+function savePromptSet() {
+  const e = editingPrompt.value;
+  if (!e || e.readonly) return;
+  const base = builtinNaiPromptSet(e.baseId);
+  // 与所基于的内置一字不差就存空串:回落对应内置、随插件版本更新(同 ComfyUIPanel 口径)
+  const spec = promptDraft.spec.trim() === base.spec.trim() ? '' : promptDraft.spec;
+  const thinking = promptDraft.thinking.trim() === base.thinking.trim() ? '' : promptDraft.thinking;
+  const name = promptDraft.name.trim() || '未命名提示词';
+  const baseId = base.id !== BUILTIN_NAI_PROMPT_ID ? base.id : undefined;
+
+  if (e.isNew) {
+    settings.nai.promptSets.push({ id: e.id, name, spec, thinking, ...(baseId ? { baseId } : {}) });
+    const targetPlan = settings.nai.plans.find(p => p.id === e.planId);
+    if (targetPlan) targetPlan.promptSetId = e.id;
+  } else {
+    const target = settings.nai.promptSets.find(p => p.id === e.id);
+    if (!target) {
+      toastr.error('这套提示词已被删除', '柏宝绘');
+      closePromptSet();
+      return;
+    }
+    target.name = name;
+    target.spec = spec;
+    target.thinking = thinking;
+    if (baseId) target.baseId = baseId;
+    else delete target.baseId;
+  }
+  closePromptSet();
+}
+
+/** 「恢复内置」只重置当前页签,并恢复回本条对应的那套内置。 */
+function resetPromptTab() {
+  const e = editingPrompt.value;
+  if (e) promptDraft[promptTab.value] = builtinNaiPromptSet(e.baseId)[promptTab.value];
+}
+
+const promptResetLabel = computed(() => {
+  const e = editingPrompt.value;
+  if (!e) return '恢复内置';
+  const baseName = builtinNaiPromptSet(e.baseId).name.replace(/\(内置\)$/, '');
+  return `恢复「${baseName}」`;
+});
+
+function insertPromptMacro(token: string) {
+  promptArea.value?.insertAtCursor(token);
+}
+
+const promptMacros = computed(() => (editingPrompt.value && !editingPrompt.value.readonly ? NL_SECTION_MACROS : []));
+
+const promptTabHint = computed(() => {
+  if (!editingPrompt.value) return '';
+  if (promptTab.value === 'spec') {
+    return '拼进自动 tag 请求,定义 Base Prompt、原生 Character Prompts 与英文自然语言写法。可用条件段按方案的「生成自然语言」开关取舍。';
+  }
+  return '输出前思考清单,作为 system 压在任务消息之后(解析时自动剥掉思考块)。槽位块是「Base 块 + 每角色一块」,与书写规范配套使用。';
+});
+
+/** 弹窗顶部的影响面说明:改共享提示词前得知道会波及谁。 */
+const promptImpact = computed(() => {
+  const e = editingPrompt.value;
+  if (!e) return '';
+  if (e.readonly) return '内置提示词只读,随插件版本更新。想改就复制一份成为自己的。';
+  if (e.isNew) {
+    const targetPlan = settings.nai.plans.find(p => p.id === e.planId);
+    return targetPlan
+      ? `保存后方案${planNames([targetPlan])}改用这套。`
+      : '保存后可在出图方案里选用。';
+  }
+  const users = plansUsingPromptSet(e.id);
+  return users.length ? `改动会影响:${planNames(users)}` : '暂无方案使用这套。';
+});
+
+function askRemovePromptSet(set: NaiPromptSet) {
+  pendingDelete.value = { type: 'prompt', id: set.id, name: set.name || '未命名提示词' };
+}
+
+function removePromptSet(id: string) {
+  // 被引用的不给删(按钮已禁用,这里再守一道:确认框开着期间别处可能刚选上它)
+  if (isBuiltinNaiPromptSet(id) || plansUsingPromptSet(id).length) return;
+  const list = settings.nai.promptSets;
+  const index = list.findIndex(p => p.id === id);
+  if (index >= 0) list.splice(index, 1);
+}
+
+function promptRemoveTitle(set: NaiPromptSet): string {
+  if (isBuiltinNaiPromptSet(set.id)) return '内置提示词不能删除';
+  const users = plansUsingPromptSet(set.id);
+  return users.length ? `正被${planNames(users)}使用,先给它们换一套再删` : '删除这套提示词';
+}
 
 /** BbiSelect 的 modelValue 是 string,而 model 是字面量联合;写入前对一遍 NAI_MODELS。 */
 const planModel = computed<string>({
@@ -978,6 +1234,60 @@ async function removeVibe(vibe: NaiVibe) {
         </div>
       </Collapsible>
 
+      <Collapsible title="提示词库" :open="false">
+        <div class="grp">
+          <div v-for="set in promptLibrary" :key="set.id" class="grp-item">
+            <button class="item-main" type="button" @click="openPromptSet(set)">
+              <span class="item-body">
+                <span class="item-title">
+                  <span class="item-name">{{ set.name || '未命名提示词' }}</span>
+                </span>
+                <span class="item-meta">{{ promptSetMeta(set) }}</span>
+              </span>
+            </button>
+            <span class="item-ops">
+              <button
+                class="icon-btn"
+                type="button"
+                :title="isBuiltinNaiPromptSet(set.id) ? '查看这套提示词' : '编辑这套提示词'"
+                :aria-label="isBuiltinNaiPromptSet(set.id) ? '查看这套提示词' : '编辑这套提示词'"
+                @click="openPromptSet(set)"
+              >
+                <Icon :name="isBuiltinNaiPromptSet(set.id) ? 'eye' : 'edit'" :size="14" />
+              </button>
+              <button
+                class="icon-btn"
+                type="button"
+                title="复制为一套新的自定义提示词"
+                aria-label="复制这套提示词"
+                @click="startNewPromptSet(set)"
+              >
+                <Icon name="copy" :size="14" />
+              </button>
+              <button
+                class="icon-btn is-danger"
+                type="button"
+                :disabled="isBuiltinNaiPromptSet(set.id) || plansUsingPromptSet(set.id).length > 0"
+                :title="promptRemoveTitle(set)"
+                aria-label="删除这套提示词"
+                @click="askRemovePromptSet(set)"
+              >
+                <Icon name="trash" :size="14" />
+              </button>
+            </span>
+          </div>
+        </div>
+        <div class="list-foot">
+          <button class="bbi-btn bbi-btn-sm" type="button" @click="startNewPromptSet()">
+            <Icon name="plus" :size="12" />
+            新建提示词
+          </button>
+        </div>
+        <p class="grp-foot">
+          每套提示词含「书写规范」与「思维链」两份,配套使用。内置的只读、随插件更新;想改就复制一份。正被方案使用的不能删除。
+        </p>
+      </Collapsible>
+
       <Collapsible title="接入点" :open="false">
         <!-- 只列名字,点行进弹窗编辑(与副 API 渠道同款) -->
         <div class="grp">
@@ -1528,8 +1838,31 @@ async function removeVibe(vibe: NaiVibe) {
               <span class="grp-label">模型</span>
               <BbiSelect class="grp-ctl-w" v-model="planModel" :options="NAI_MODELS" aria-label="NAI 模型" />
             </div>
+            <div class="grp-row">
+              <span class="grp-label">
+                提示词
+                <small class="grp-sub">{{ planPromptSetHint }}</small>
+              </span>
+              <span class="grp-ctl">
+                <BbiSelect
+                  class="grp-ctl-w is-short"
+                  v-model="planPromptSetId"
+                  :options="promptOptions"
+                  aria-label="方案使用的提示词"
+                />
+                <button
+                  class="icon-btn"
+                  type="button"
+                  title="查看 / 编辑这套提示词"
+                  aria-label="查看或编辑方案使用的提示词"
+                  @click="openPlanPromptSet"
+                >
+                  <Icon name="text" :size="14" />
+                </button>
+              </span>
+            </div>
           </div>
-          <p class="grp-foot">接入点的地址与 Key 在面板的「接入点」里管理。</p>
+          <p class="grp-foot">接入点的地址与 Key 在面板的「接入点」里管理;提示词规范与思维链在「提示词库」里管理。</p>
         </section>
 
         <section class="grp-sec">
@@ -1787,6 +2120,18 @@ async function removeVibe(vibe: NaiVibe) {
           <div class="grp-cap">画面</div>
           <div class="grp">
             <div class="grp-row">
+              <span class="grp-label">
+                出场角色
+                <small class="grp-sub">{{ planCastModeDesc }}</small>
+              </span>
+              <BbiSelect
+                class="grp-ctl-w"
+                v-model="planCastMode"
+                :options="castModeOptions"
+                aria-label="出场角色策略"
+              />
+            </div>
+            <div class="grp-row">
               <span class="grp-label">画幅方向</span>
               <div
                 class="bbi-segmented seg-sm"
@@ -1937,6 +2282,105 @@ async function removeVibe(vibe: NaiVibe) {
 
     <!-- 只从方案弹窗里唤起,叠在它上面 -->
     <NaiArtistPicker v-model:open="artistPickerOpen" :plan-id="plan.id" />
+
+    <!-- ===== 提示词编辑弹窗(与 ComfyUIPanel 同款) ===== -->
+    <!-- 可能从方案弹窗里叠开,故走叠加层 -->
+    <ModalMask :open="!!editingPrompt" top-layer @close="closePromptSet">
+      <div
+        v-if="editingPrompt"
+        class="bbi-modal bbi-modal-wide"
+        role="dialog"
+        aria-modal="true"
+        aria-label="编辑 NAI 提示词"
+      >
+        <header class="bbi-modal-head">
+          <span class="bbi-modal-title">
+            {{ editingPrompt.readonly ? '查看' : editingPrompt.isNew ? '新建' : '编辑' }} NAI 提示词
+          </span>
+          <button class="bbi-icon-mini" type="button" title="关闭" @click="closePromptSet">
+            <Icon name="close" />
+          </button>
+        </header>
+
+        <div class="ps-name-row">
+          <span class="bbi-modal-label">名称</span>
+          <input
+            v-model="promptDraft.name"
+            class="bbi-input"
+            type="text"
+            placeholder="提示词名称"
+            spellcheck="false"
+            :readonly="editingPrompt.readonly"
+          />
+        </div>
+
+        <p class="bbi-modal-label ps-impact">{{ promptImpact }}</p>
+
+        <div class="bbi-segmented ps-tabs" role="tablist" aria-label="提示词分页">
+          <button
+            v-for="tab in PROMPT_TABS"
+            :key="tab.value"
+            class="bbi-seg"
+            :class="{ 'is-on': promptTab === tab.value }"
+            type="button"
+            role="tab"
+            :aria-selected="promptTab === tab.value"
+            @click="promptTab = tab.value"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
+
+        <p class="bbi-modal-label">{{ promptTabHint }}</p>
+
+        <div v-if="promptMacros.length" class="bbi-macro-bar">
+          <span class="bbi-macro-tip">点击插入宏:</span>
+          <button
+            v-for="mac in promptMacros"
+            :key="mac.token"
+            class="bbi-macro"
+            type="button"
+            :title="mac.desc"
+            @click="insertPromptMacro(mac.token)"
+          >
+            {{ mac.token }}
+          </button>
+        </div>
+
+        <BbiTextarea
+          ref="promptArea"
+          v-model="promptText"
+          class="bbi-prompt-area"
+          :rows="12"
+          :max-rows="28"
+          mono
+          :readonly="editingPrompt.readonly"
+        />
+
+        <footer class="bbi-modal-foot">
+          <template v-if="!editingPrompt.readonly">
+            <button
+              class="bbi-btn bbi-btn-danger"
+              type="button"
+              title="只重置当前页签为对应内置原文,另一页不动"
+              @click="resetPromptTab"
+            >
+              <Icon name="refresh" /> {{ promptResetLabel }}
+            </button>
+            <span class="bbi-modal-foot-spacer"></span>
+            <button class="bbi-btn" type="button" @click="closePromptSet">取消</button>
+            <button class="bbi-btn bbi-btn-primary" type="button" @click="savePromptSet">完成</button>
+          </template>
+          <template v-else>
+            <button class="bbi-btn" type="button" @click="forkBuiltinInEditor">
+              <Icon name="copy" /> 复制为自定义
+            </button>
+            <span class="bbi-modal-foot-spacer"></span>
+            <button class="bbi-btn bbi-btn-primary" type="button" @click="closePromptSet">关闭</button>
+          </template>
+        </footer>
+      </div>
+    </ModalMask>
 
     <ModalMask :open="migrateConfirmOpen" @close="migrateConfirmOpen = false">
       <div class="bbi-modal" role="dialog" aria-modal="true" aria-label="从智绘姬迁移">
@@ -2149,6 +2593,10 @@ async function removeVibe(vibe: NaiVibe) {
   flex: 0 1 auto;
   min-width: 0;
 }
+/* 后面跟一个 30px 图标钮的:扣掉钮宽 + 间距,右缘仍与别的行对齐 */
+.grp .grp-ctl-w.is-short {
+  width: calc(var(--ctl-w) - 36px);
+}
 
 /* —— 方案弹窗:画师串入口。外观对齐 BbiSelect 的触发器,有预览图时左侧多一枚 3:4 小图 —— */
 .art-trigger {
@@ -2268,6 +2716,19 @@ async function removeVibe(vibe: NaiVibe) {
   outline-offset: -2px;
   border-radius: var(--bbi-radius-sm);
 }
+.item-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.item-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
 .item-name {
   min-width: 0;
   overflow: hidden;
@@ -2276,6 +2737,13 @@ async function removeVibe(vibe: NaiVibe) {
   font-size: 13.5px;
   font-weight: 600;
   transition: color var(--bbi-dur) var(--bbi-ease);
+}
+.item-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--bbi-ink-muted);
 }
 .item-main:hover .item-name {
   color: var(--bbi-accent);
@@ -2942,6 +3410,56 @@ async function removeVibe(vibe: NaiVibe) {
 .bbi-icon-mini:hover {
   color: var(--bbi-accent);
   border-color: var(--bbi-accent);
+}
+.bbi-modal-wide {
+  max-width: 680px;
+}
+.bbi-prompt-area {
+  line-height: 1.6;
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+}
+.ps-name-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+.ps-impact {
+  margin: 0;
+}
+.ps-tabs {
+  align-self: flex-start;
+}
+.bbi-macro-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.bbi-macro-tip {
+  font-size: 12px;
+  color: var(--bbi-ink-muted);
+  margin-right: 2px;
+}
+.bbi-macro {
+  padding: 3px 9px;
+  border: 1px solid var(--bbi-line-strong);
+  border-radius: var(--bbi-radius-pill);
+  background: var(--bbi-surface-2);
+  color: var(--bbi-ink-soft);
+  font-family: var(--bbi-font-mono);
+  font-size: 12px;
+  cursor: pointer;
+  transition: color var(--bbi-dur) var(--bbi-ease), border-color var(--bbi-dur) var(--bbi-ease),
+    background var(--bbi-dur) var(--bbi-ease);
+}
+.bbi-macro:hover {
+  color: var(--bbi-accent);
+  border-color: var(--bbi-accent);
+  background: var(--bbi-accent-soft);
 }
 .bbi-modal-foot-spacer {
   flex: 1 1 auto;
